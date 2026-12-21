@@ -48,11 +48,13 @@ class SegmentTab:
             with ui.column().classes('w-full gap-2') as self.panel:
                 self.panel.visible = False
 
-                # Split the form into generation settings and rendering/editing
-                # info. Each tab carries its own action toolbar; live render
-                # status stays visible below so it's readable from either tab.
+                # Split the form into generation settings, loading an existing
+                # video, and rendering/editing info. Each tab carries its own
+                # action toolbar; live render status stays visible below so it's
+                # readable from any tab.
                 with ui.tabs().classes('w-full') as self.inner_tabs:
                     gen_tab = ui.tab('Generate')
+                    load_tab = ui.tab('Load')
                     edit_tab = ui.tab('Edit')
 
                 with ui.tab_panels(self.inner_tabs, value=gen_tab).classes('w-full'):
@@ -143,12 +145,8 @@ class SegmentTab:
                             'dense outlined debounce=400'
                         ).classes('w-full')
 
-                    # ---- Edit tab: rendering / editing info ---------------
-                    with ui.tab_panel(edit_tab):
-                        # Toolbar (reserved for edit-tab actions).
-                        with ui.row().classes('items-center w-full no-wrap').style('gap: 4px'):
-                            pass
-
+                    # ---- Load tab: bring in an existing video -------------
+                    with ui.tab_panel(load_tab):
                         # Upload a video directly as this segment's clip — the
                         # alternative to generating one from frames on the other tab.
                         self.clip_upload = ui.upload(
@@ -156,6 +154,12 @@ class SegmentTab:
                             auto_upload=True,
                             on_upload=self._on_clip_upload,
                         ).props('dense accept=.mp4,.mov,.m4v,.webm,.mkv,.avi').classes('w-full')
+
+                    # ---- Edit tab: rendering / editing info ---------------
+                    with ui.tab_panel(edit_tab):
+                        # Toolbar (reserved for edit-tab actions).
+                        with ui.row().classes('items-center w-full no-wrap').style('gap: 4px'):
+                            pass
 
                         # Earlier takes of this segment (content-addressed, newest first) —
                         # pick one to preview it.
