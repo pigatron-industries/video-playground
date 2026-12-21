@@ -6,18 +6,12 @@ at the end of the loop instead. The decision lives in ``defer_swap``; these
 tests cover its truth table, the widget's queue/apply behavior, and the
 boundary waiter's hold/apply decisions — all headless (no browser needed).
 
-No test framework is installed in this project, so run directly with the
-project venv:
+Run with pytest from the project root:
 
-    .venv/bin/python tests/test_preview_swap.py
+    .venv/bin/python -m pytest tests/test_preview_swap.py
 """
 
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from frontend.preview_tab import PreviewTab, defer_swap  # noqa: E402
+from frontend.preview_tab import PreviewTab, defer_swap
 
 
 def _tab_with_looping_clip() -> PreviewTab:
@@ -227,15 +221,3 @@ def test_probe_uses_captured_client_not_context() -> None:
     tab._toolbar.client = _SpyClient()
     state = asyncio.run(tab._probe('v?1:0'))
     assert state == {'ended': True, 'playing': False}
-
-
-def main() -> None:
-    tests = [v for k, v in sorted(globals().items()) if k.startswith('test_') and callable(v)]
-    for t in tests:
-        t()
-        print(f'ok  {t.__name__}')
-    print(f'{len(tests)} tests passed')
-
-
-if __name__ == '__main__':
-    main()

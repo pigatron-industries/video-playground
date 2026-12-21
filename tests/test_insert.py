@@ -1,107 +1,78 @@
-"""Tests for insert_segment_keyframes (the timeline Insert button's pure logic).
+"""Tests for add_segment (backend/plan_ops.py) — the timeline Insert button's
+pure logic. A fresh empty segment lands before ``before_id`` (or at the end when
+None), seeded with the previous segment's end frame so consecutive segments line
+up; later segments slide back to make room.
 
-No test framework is installed in this project, so run directly with the
-project venv:
+Run with pytest from the project root:
 
-    .venv/bin/python tests/test_insert.py
+    .venv/bin/python -m pytest tests/test_insert.py
 """
 
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from frontend.app import insert_segment_keyframes  # noqa: E402
+from backend.models import RenderPlan, Segment
+from backend.plan_ops import add_segment
 
 
-def kf(id_: str, time: float) -> dict:
-    return {'id': id_, 'time': time}
-
-
-def new_id_from(new_kfs: list[dict], known: tuple[str, ...]) -> str:
-    """The one inserted keyframe id (the only one not in the original set)."""
-    return [k['id'] for k in new_kfs if k['id'] not in known][0]
+def seg(id_: str, seconds: float = 5.0, **kwargs) -> Segment:
+    return Segment(id=id_, duration_frames=int(seconds * 24), **kwargs)
 
 
 def test_insert_before_middle_segment() -> None:
-    kfs = [kf('a', 0), kf('b', 5), kf('c', 10)]
-    new_kfs, new_seg_id = insert_segment_keyframes(kfs, 'b-c')
+    plan = RenderPlan(segments=[seg('a'), seg('b')])
+    new = add_segment(plan, before_id='b')
 
-    # The fresh keyframe lands at the selected segment's start point (t=5);
-    # b and c move back by 5s. Order: a, <new>, b, c.
-    nid = new_id_from(new_kfs, ('a', 'b', 'c'))
-    assert [k['id'] for k in new_kfs] == ['a', nid, 'b', 'c']
-    assert [k['time'] for k in new_kfs] == [0.0, 5.0, 10.0, 15.0]
-
-    # The new segment is the one between <new> and b — it sits before the
-    # selected (b-c), which keeps its own duration further along.
-    assert new_seg_id == f'{nid}-b'
+    assert new is not None and new is plan.segments[1]
+    # Order: a, <new>, b — the selected (b) keeps its 5s, shifted later.
+    assert [s.id for s in plan.segments] == ['a', new.id, 'b']
+    assert plan.span_of('b') == (10.0, 15.0)
 
 
 def test_insert_before_first_segment() -> None:
-    kfs = [kf('a', 0), kf('b', 5)]
-    new_kfs, new_seg_id = insert_segment_keyframes(kfs, 'a-b')
+    plan = RenderPlan(segments=[seg('a'), seg('b')])
+    new = add_segment(plan, before_id='a')
 
-    # No preceding segment to split — the fresh keyframe becomes the new head.
-    nid = new_id_from(new_kfs, ('a', 'b'))
-    assert [k['id'] for k in new_kfs] == [nid, 'a', 'b']
-    assert [k['time'] for k in new_kfs] == [0.0, 5.0, 10.0]
-    # The selected (a-b) keeps its 5s duration, just shifted later.
-    a = next(k for k in new_kfs if k['id'] == 'a')
-    b = next(k for k in new_kfs if k['id'] == 'b')
-    assert round(b['time'] - a['time'], 1) == 5.0
-    assert new_seg_id == f'{nid}-a'
+    # No preceding segment — the fresh one becomes the head, with nothing to seed from.
+    assert [s.id for s in plan.segments] == [new.id, 'a', 'b']
+    assert new.start_image_path is None
+    assert plan.span_of('a') == (5.0, 10.0)
 
 
 def test_insert_at_end_when_nothing_selected() -> None:
-    kfs = [kf('a', 0), kf('b', 5)]
-    new_kfs, new_seg_id = insert_segment_keyframes(kfs)
+    plan = RenderPlan(segments=[seg('a'), seg('b')])
+    new = add_segment(plan)
 
-    # Appended after the last keyframe; existing keyframes are untouched.
-    nid = new_id_from(new_kfs, ('a', 'b'))
-    assert [k['id'] for k in new_kfs] == ['a', 'b', nid]
-    assert [k['time'] for k in new_kfs] == [0.0, 5.0, 10.0]
-    assert new_seg_id == f'b-{nid}'
+    # Appended after the last segment; existing ones are untouched.
+    assert [s.id for s in plan.segments] == ['a', 'b', new.id]
+    assert plan.span_of(new.id) == (10.0, 15.0)
 
 
 def test_insert_bootstraps_empty_timeline() -> None:
-    new_kfs, new_seg_id = insert_segment_keyframes([])
+    plan = RenderPlan()
+    new = add_segment(plan)
 
-    # Two keyframes at 0 and the default length form the first segment.
-    assert [k['time'] for k in new_kfs] == [0.0, 5.0]
-    first_id, second_id = (k['id'] for k in new_kfs)
-    assert new_seg_id == f'{first_id}-{second_id}'
+    # One default-length (5s) segment forming the whole timeline.
+    assert [s.id for s in plan.segments] == [new.id]
+    assert plan.span_of(new.id) == (0.0, 5.0)
 
 
 def test_insert_respects_custom_length() -> None:
-    kfs = [kf('a', 0), kf('b', 5)]
-    new_kfs, _ = insert_segment_keyframes(kfs, 'a-b', length=3.0)
+    plan = RenderPlan(segments=[seg('a')])
+    new = add_segment(plan, duration=3.0)
 
-    # The inserted block is exactly 3s wide (fresh keyframe at t=0, a at t=3).
-    nid = new_id_from(new_kfs, ('a', 'b'))
-    n = next(k for k in new_kfs if k['id'] == nid)
-    a = next(k for k in new_kfs if k['id'] == 'a')
-    assert round(a['time'] - n['time'], 1) == 3.0
+    assert new.duration_frames == 72  # 3s at the default 24fps
+    assert new.duration_seconds == 3.0
+
+
+def test_new_segment_seeds_previous_end_frame() -> None:
+    a = seg('a', end_image_path='a-end.png')
+    b = seg('b', start_image_path='stale.png')
+    plan = RenderPlan(segments=[a, b])
+
+    new = add_segment(plan, before_id='b')
+    # The fresh segment picks up where 'a' ends, so the chain stays connected.
+    assert new.start_image_path == 'a-end.png'
 
 
 def test_insert_rejects_unknown_segment() -> None:
-    kfs = [kf('a', 0), kf('b', 5)]
-    assert insert_segment_keyframes(kfs, 'zz-qq') is None
-
-
-def test_insert_rejects_non_adjacent_pair() -> None:
-    # a and c are not consecutive (b sits between them) — not a real segment.
-    kfs = [kf('a', 0), kf('b', 5), kf('c', 10)]
-    assert insert_segment_keyframes(kfs, 'a-c') is None
-
-
-def main() -> None:
-    tests = [v for k, v in sorted(globals().items()) if k.startswith('test_') and callable(v)]
-    for t in tests:
-        t()
-        print(f'ok  {t.__name__}')
-    print(f'{len(tests)} tests passed')
-
-
-if __name__ == '__main__':
-    main()
+    plan = RenderPlan(segments=[seg('a')])
+    assert add_segment(plan, before_id='zz-qq') is None
+    assert [s.id for s in plan.segments] == ['a']

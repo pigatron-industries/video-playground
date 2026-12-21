@@ -1,10 +1,10 @@
 """The "Media" panel as a standalone widget.
 
 Lists every image and rendered clip stored in the open project, with a
-thumbnail, its media type (Image / Video), and how many video segments
-reference it in the plan. It owns only the rendering of that table; *which*
-files exist (and their usage counts) is resolved in ``app.py`` from the
-project folder + plan and passed in via ``set_items`` — same split as
+thumbnail, its filename, its media type (Image / Video), and how many video
+segments reference it in the plan. It owns only the rendering of that table;
+*which* files exist (and their usage counts) is resolved in ``app.py`` from
+the project folder + plan and passed in via ``set_items`` — same split as
 RenderQueueTab.
 
 The "only rebuild when the list actually changed" check lives here, so the
@@ -16,7 +16,7 @@ from nicegui import ui
 
 
 class MediaTab:
-    """A thumbnail / type / usage-count table of the project's media files."""
+    """A thumbnail / filename / type / usage-count table of the project's media files."""
 
     def __init__(self) -> None:
         self._last_signature = None
@@ -31,7 +31,15 @@ class MediaTab:
                 'padding: 6px 10px; border-bottom: 1px solid #34343c'
             ):
                 ui.label('Thumbnail').classes('text-caption text-grey').style('width: 72px')
-                ui.label('Type').classes('text-caption text-grey').style('flex: 1')
+                # flex + min-width:0 lets this column shrink so long filenames
+                # ellipsis instead of pushing the other columns off-screen.
+                ui.label('File').classes('text-caption text-grey').style(
+                    'flex: 1; min-width: 0; overflow: hidden; '
+                    'text-overflow: ellipsis; white-space: nowrap'
+                )
+                ui.label('Type').classes('text-caption text-grey').style(
+                    'width: 56px; text-align: right'
+                )
                 ui.label('Segments using it').classes(
                     'text-caption text-grey'
                 ).style('width: 130px; text-align: right')
@@ -68,9 +76,13 @@ class MediaTab:
                             f'style="width:72px;height:40px;object-fit:cover;'
                             f'border-radius:4px;background:#111"></video>'
                         )
+                    ui.label(item['name']).classes('text-body2').style(
+                        'flex: 1; min-width: 0; overflow: hidden; '
+                        'text-overflow: ellipsis; white-space: nowrap'
+                    ).tooltip(item['name'])
                     ui.label('Image' if kind == 'image' else 'Video').classes(
                         'text-body2'
-                    ).style(f'flex: 1')
+                    ).style('width: 56px; text-align: right')
                     uses_label = (
                         f'{uses} segment{"s" if uses != 1 else ""}'
                         if uses else 'unused'

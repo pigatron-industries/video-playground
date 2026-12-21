@@ -4,18 +4,12 @@ The left/right arrows move the timeline's segment selection to the previous /
 next segment, from any starting state (a selected segment or none). The pure
 decision lives in ``selection_target``; this exercises its edge cases.
 
-No test framework is installed in this project, so run directly with the
-project venv:
+Run with pytest from the project root:
 
-    .venv/bin/python tests/test_selection_nav.py
+    .venv/bin/python -m pytest tests/test_selection_nav.py
 """
 
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from frontend.app import selection_target  # noqa: E402
+from frontend.app import selection_target
 
 
 IDS = ['a', 'b', 'c']
@@ -66,15 +60,3 @@ def test_single_segment_boundaries() -> None:
     # ...but once it is selected there is nowhere further to go.
     assert selection_target(['only'], 'only', +1) is None
     assert selection_target(['only'], 'only', -1) is None
-
-
-def main() -> None:
-    tests = [v for k, v in sorted(globals().items()) if k.startswith('test_') and callable(v)]
-    for t in tests:
-        t()
-        print(f'ok  {t.__name__}')
-    print(f'{len(tests)} tests passed')
-
-
-if __name__ == '__main__':
-    main()

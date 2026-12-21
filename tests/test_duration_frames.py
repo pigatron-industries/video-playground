@@ -3,19 +3,13 @@
 boundaries). Also covers loading old timeline.json files that stored the length
 as a float number of seconds under ``duration``.
 
-No test framework is installed in this project, so run directly with the
-project venv:
+Run with pytest from the project root:
 
-    .venv/bin/python tests/test_duration_frames.py
+    .venv/bin/python -m pytest tests/test_duration_frames.py
 """
 
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from backend.models import DEFAULT_FPS, RenderPlan, Segment  # noqa: E402
-from backend.plan_ops import MIN_DURATION, add_segment, resize_segment  # noqa: E402
+from backend.models import DEFAULT_FPS, RenderPlan, Segment
+from backend.plan_ops import MIN_DURATION, add_segment, resize_segment
 
 
 def test_new_segment_stores_integer_frames_at_default_fps() -> None:
@@ -94,15 +88,3 @@ def test_legacy_migration_is_skipped_when_new_field_present() -> None:
     # A file already using duration_frames must not be re-migrated from a stray "duration".
     seg = Segment(**{'duration_frames': 72, 'fps': 30.0, 'duration': 99.0})
     assert seg.duration_frames == 72
-
-
-def main() -> None:
-    tests = [v for k, v in sorted(globals().items()) if k.startswith('test_') and callable(v)]
-    for t in tests:
-        t()
-        print(f'ok  {t.__name__}')
-    print(f'{len(tests)} tests passed')
-
-
-if __name__ == '__main__':
-    main()

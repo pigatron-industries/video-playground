@@ -1,108 +1,74 @@
-"""Tests for the segment reorder logic in frontend/app.py.
+"""Tests for move_segment (backend/plan_ops.py) — the timeline reorder logic.
+Segments keep their own ids, durations and render state; moving one permutes
+the list order and every span is re-derived from the new arrangement.
 
-No test framework is installed in this project, so run directly with the
-project venv:
+Run with pytest from the project root:
 
-    .venv/bin/python tests/test_reorder.py
+    .venv/bin/python -m pytest tests/test_reorder.py
 """
 
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from backend.models import Keyframe, RenderPlan, Segment  # noqa: E402
-from frontend.app import reorder_segments  # noqa: E402
+from backend.models import RenderPlan, Segment
+from backend.plan_ops import move_segment
 
 
-def make_plan(times, prompts) -> RenderPlan:
-    """Build a plan whose keyframes sit at ``times`` and whose segments (in
-    positional order) carry the given prompts / durations. Durations are the
-    gaps between consecutive times."""
-    kfs = [Keyframe(id=f'k{i}', time=t) for i, t in enumerate(times)]
-    segs = []
-    for i in range(len(times) - 1):
-        dur = round(times[i + 1] - times[i], 1)
-        segs.append(Segment(
-            id=f'k{i}-k{i + 1}', start_time=times[i], end_time=times[i + 1],
-            duration=dur, prompt=prompts[i],
-        ))
-    return RenderPlan(total_duration=max(times), keyframes=kfs, segments=segs)
+def seg(id_: str, seconds: float = 5.0, **kwargs) -> Segment:
+    return Segment(id=id_, duration_frames=int(seconds * 24), **kwargs)
 
 
 def test_swap_two_segments_moves_content_and_durations() -> None:
-    plan = make_plan([0, 5, 8], ['zoom', 'pan'])
-    # Give the two segments distinct render state so we can assert it follows.
-    plan.segments[1].status = 'done'
-    plan.segments[1].output_path = '/clips/pan.mp4'
+    zoom = seg('zoom', 5.0, prompt='zoom')
+    pan = seg('pan', 3.0, prompt='pan', status='done', output_path='/clips/pan.mp4')
+    plan = RenderPlan(segments=[zoom, pan])
 
-    new_kfs = reorder_segments(plan, 1, 0)  # move slot 1 to the front
-
-    assert [k['id'] for k in new_kfs] == ['k0', 'k1', 'k2']
-    # Durations permuted with content: "pan" (3s) now first, "zoom" (5s) second.
-    assert (new_kfs[0]['time'], new_kfs[1]['time'], new_kfs[2]['time']) == (0.0, 3.0, 8.0)
-
-    # Positional slot ids are unchanged; their content now differs.
-    assert [s.id for s in plan.segments] == ['k0-k1', 'k1-k2']
-    first, second = plan.segments
-    assert (first.prompt, first.duration) == ('pan', 3.0)
-    assert (first.start_time, first.end_time) == (0.0, 3.0)
-    assert first.status == 'done' and first.output_path == '/clips/pan.mp4'
-    assert (second.prompt, second.duration) == ('zoom', 5.0)
-    assert (second.start_time, second.end_time) == (3.0, 8.0)
+    assert move_segment(plan, 1, 0) is True
+    # Content moved with its segment: "pan" (3s) now runs first.
+    assert [s.id for s in plan.segments] == ['pan', 'zoom']
+    assert plan.span_of('pan') == (0.0, 3.0)
+    assert plan.span_of('zoom') == (3.0, 8.0)
+    # Render state travelled with the segment.
+    assert (pan.prompt, pan.status, pan.output_path) == ('pan', 'done', '/clips/pan.mp4')
 
 
 def test_move_middle_to_front_among_three() -> None:
-    plan = make_plan([0, 4, 9, 15], ['S1', 'S2', 'S3'])
+    s1 = seg('s1', 5.0, prompt='S1')
+    s2 = seg('s2', 4.0, prompt='S2')
+    s3 = seg('s3', 6.0, prompt='S3')
+    plan = RenderPlan(segments=[s1, s2, s3])
 
-    new_kfs = reorder_segments(plan, 1, 0)  # S2 to the front
+    assert move_segment(plan, 1, 0) is True
+    assert [s.id for s in plan.segments] == ['s2', 's1', 's3']
+    # Durations follow their segments; spans re-derive from the new order.
+    assert [s.duration_frames for s in plan.segments] == [96, 120, 144]
+    assert plan.span_of('s1') == (4.0, 9.0)
+    assert plan.span_of('s3') == (9.0, 15.0)
 
-    assert [k['id'] for k in new_kfs] == ['k0', 'k1', 'k2', 'k3']
-    # New durations [5, 4, 6]: b=5, c=9 (coincidentally unchanged), d=15.
-    assert [k['time'] for k in new_kfs] == [0.0, 5.0, 9.0, 15.0]
-    # Content order is now S2, S1, S3 across the positional slots.
-    assert [s.prompt for s in plan.segments] == ['S2', 'S1', 'S3']
-    assert [s.duration for s in plan.segments] == [5.0, 4.0, 6.0]
+
+def test_move_to_end_shifts_intermediates_left() -> None:
+    s1 = seg('s1', prompt='S1')
+    s2 = seg('s2', prompt='S2')
+    s3 = seg('s3', prompt='S3')
+    plan = RenderPlan(segments=[s1, s2, s3])
+
+    assert move_segment(plan, 0, 2) is True
+    assert [s.id for s in plan.segments] == ['s2', 's3', 's1']
 
 
 def test_noop_when_same_slot() -> None:
-    plan = make_plan([0, 5, 8], ['zoom', 'pan'])
-    before = [(s.id, s.prompt, s.duration) for s in plan.segments]
+    plan = RenderPlan(segments=[seg('a'), seg('b')])
+    before = [(s.id, s.prompt) for s in plan.segments]
 
-    assert reorder_segments(plan, 0, 0) is None
-    assert [(s.id, s.prompt, s.duration) for s in plan.segments] == before
+    assert move_segment(plan, 0, 0) is False
+    assert [(s.id, s.prompt) for s in plan.segments] == before
 
 
 def test_out_of_range_rejected() -> None:
-    plan = make_plan([0, 5, 8], ['zoom', 'pan'])
-    assert reorder_segments(plan, 2, 0) is None   # from beyond last slot
-    assert reorder_segments(plan, 0, 9) is None   # to beyond last slot
-    assert reorder_segments(plan, -1, 0) is None  # negative
+    plan = RenderPlan(segments=[seg('a'), seg('b')])
+    assert move_segment(plan, 2, 0) is False   # from beyond last slot
+    assert move_segment(plan, 0, 9) is False   # to beyond last slot
+    assert move_segment(plan, -1, 0) is False  # negative
+    assert [s.id for s in plan.segments] == ['a', 'b']
 
 
 def test_single_segment_cannot_reorder() -> None:
-    plan = make_plan([0, 5], ['only'])
-    assert reorder_segments(plan, 0, 0) is None
-
-
-def test_leading_gap_preserved() -> None:
-    # First keyframe not at t=0 — the leading gap must stay put.
-    plan = make_plan([2, 7, 9], ['X', 'Y'])
-
-    new_kfs = reorder_segments(plan, 0, 1)  # move X after Y
-
-    assert [k['time'] for k in new_kfs] == [2.0, 4.0, 9.0]
-    assert plan.segments[0].prompt == 'Y' and (plan.segments[0].start_time, plan.segments[0].end_time) == (2.0, 4.0)
-    assert plan.segments[1].prompt == 'X' and (plan.segments[1].start_time, plan.segments[1].end_time) == (4.0, 9.0)
-
-
-def main() -> None:
-    tests = [v for k, v in sorted(globals().items()) if k.startswith('test_') and callable(v)]
-    for t in tests:
-        t()
-        print(f'ok  {t.__name__}')
-    print(f'{len(tests)} tests passed')
-
-
-if __name__ == '__main__':
-    main()
+    plan = RenderPlan(segments=[seg('only')])
+    assert move_segment(plan, 0, 0) is False

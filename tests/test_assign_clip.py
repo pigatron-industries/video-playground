@@ -2,19 +2,13 @@
 uploaded) the segment's current take, marking it done, and keeping the
 previous take reachable in its history.
 
-No test framework is installed in this project, so run directly with the
-project venv:
+Run with pytest from the project root:
 
-    .venv/bin/python tests/test_assign_clip.py
+    .venv/bin/python -m pytest tests/test_assign_clip.py
 """
 
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from backend.models import Segment  # noqa: E402
-from backend.plan_ops import assign_clip  # noqa: E402
+from backend.models import Segment
+from backend.plan_ops import assign_clip
 
 
 def test_assign_sets_output_and_marks_done() -> None:
@@ -73,15 +67,3 @@ def test_history_order_is_newest_first_across_takes() -> None:
     assign_clip(seg, '/clips/three.mp4')
     assert seg.output_path == '/clips/three.mp4'
     assert seg.history == ['/clips/two.mp4', '/clips/one.mp4']
-
-
-def main() -> None:
-    tests = [v for k, v in sorted(globals().items()) if k.startswith('test_') and callable(v)]
-    for t in tests:
-        t()
-        print(f'ok  {t.__name__}')
-    print(f'{len(tests)} tests passed')
-
-
-if __name__ == '__main__':
-    main()
