@@ -16,6 +16,7 @@ Page layout (three sections):
 """
 
 import asyncio
+import json
 import shutil
 import tempfile
 from pathlib import Path
@@ -143,6 +144,10 @@ def build_page() -> None:
             /* Let each tab panel fill its flex-sized container so the inner
                columns can scroll instead of overflowing past the viewport. */
             .q-tab-panel { height: 100%; min-height: 0; }
+            /* Highlight for the Load tab's uploaders while a clip dragged from
+               the Media tab hovers over them (see segment_tab drop zones). */
+            .media-drop-active { outline: 2px dashed #4dd0e1; outline-offset: -2px;
+                                 border-radius: 6px; background: rgba(77, 208, 225, 0.08); }
             """
         )
 
@@ -210,6 +215,7 @@ def build_page() -> None:
                                 on_copy_start_to_end=lambda: copy_start_to_end_frame(),
                                 on_generate=lambda: generate_selected_segment(),
                                 on_history_select=lambda path: on_history_select(path),
+                                on_media_drop=lambda which: handle_media_drop(which),
                             )
 
                         with ui.tab_panel(project_tab):
@@ -631,6 +637,63 @@ def build_page() -> None:
             state['video_src'] = None  # force the preview to load the new clip
             show_selection()
             ui.notify("Uploaded as this segment's clip.", type='positive')
+
+        async def handle_media_drop(which: str) -> None:
+            """A clip dragged from the Media tab onto one of the Load tab's
+            uploaders. The file already lives in clips/, so this just points the
+            selected segment at it — no re-upload, and the previous take (for a
+            center drop) moves to history like any other assignment."""
+            if not is_open():
+                ui.notify('Open a project folder before adding clips.', type='warning')
+                return
+            seg = current_segment()
+            if seg is None:
+                ui.notify('Select a video segment first.', type='warning')
+                return
+            # The document-level capture listener installed by segment_tab
+            # stashed the drag payload (JSON with the clip's kind + filename) on
+            # the client; read it back now.
+            payload = await ui.run_javascript('return window.__mediaDropPayload || ""')
+            try:
+                data = json.loads(payload) if payload else None
+            except ValueError:
+                data = None
+            if not isinstance(data, dict) or data.get('kind') != 'video':
+                # Not a Media-tab drag (e.g. an OS file drop — the uploader's own
+                # handling takes care of those), so stay out of the way.
+                return
+            name = Path(str(data.get('name', ''))).name  # basename only — no traversal
+            clip_path = active_folder() / 'clips' / name
+            if not name or not clip_path.is_file():
+                ui.notify('That clip is no longer in the project.', type='negative')
+                return
+            # A queued/in-flight render would overwrite the assignment when it lands.
+            if seg.status in ('queued', 'rendering'):
+                ui.notify('Wait for this segment to finish rendering first.', type='warning')
+                return
+            if which == 'center':
+                assign_clip(seg, str(clip_path))
+                save_plan(load_plan())
+                # Side videos turn the center clip into a trio — re-render the
+                # composite so it stays in sync with the new center take.
+                if seg.left_video_path or seg.right_video_path:
+                    await recomposite_segment(seg, load_plan())
+                    save_plan(load_plan())
+                state['video_src'] = None  # force the preview to load the new clip
+                show_selection()
+                ui.notify("Reused as this segment's clip.", type='positive')
+            else:
+                if which == 'left':
+                    seg.left_video_path = str(clip_path)
+                else:
+                    seg.right_video_path = str(clip_path)
+                save_plan(load_plan())
+                # The trio preview is derived from the attached videos — re-render
+                # it so the segment plays as one composited clip.
+                await recomposite_segment(seg, load_plan())
+                save_plan(load_plan())
+                show_selection()
+                ui.notify(f"Attached as this segment's {which} video.", type='positive')
 
         async def recomposite_segment(seg: Segment, plan: RenderPlan) -> bool:
             """Re-render the segment's composited trio preview after its videos

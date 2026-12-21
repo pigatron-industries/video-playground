@@ -8,9 +8,73 @@ It owns only its UI. Domain logic — resolving which segment is selected, savin
 the plan, seeding neighbouring segments' frames, enqueuing renders — lives in
 ``app.py``, which drives this widget through ``set_segment`` / the small update
 methods below and receives user actions via the constructor callbacks.
+
+The Load tab's uploaders double as drop targets for clips dragged from the
+Media tab (see :meth:`SegmentTab._build_media_drop_zone`): dropping one reuses
+the already-stored clip for the segment instead of uploading it again.
 """
 
 from nicegui import ui
+
+# --- Media-tab drag & drop ---------------------------------------------------
+# Clips dragged from the Media tab carry a JSON payload ({kind, name}) in
+# dataTransfer (see media_tab._clip_drag_js). Quasar's uploader renders its own
+# full-size drag-and-drop overlay as soon as any drag passes over it — and that
+# overlay swallows drops (its handlers stop propagation), so listeners on a
+# wrapper around the uploader would never see them. Instead, one document-level
+# capture-phase listener (installed once per client below) intercepts Media-tab
+# drags before Quasar's bubble-phase handlers run: it highlights the zone under
+# the cursor and stops the dragover from reaching Quasar, so no overlay is ever
+# raised for these drags. The drop then bubbles normally to each zone's Python
+# 'drop' listener. DOM events can't carry custom args through NiceGUI's event
+# bridge, so the payload rides along on ``window.__mediaDropPayload``, which
+# app.py reads back via run_javascript. OS file drops (dataTransfer types
+# include "Files") are left entirely to Quasar's own uploader handling.
+
+_INSTALL_MEDIA_DROP_JS = """
+(() => {
+  if (window.__mediaDropInstalled) return;
+  window.__mediaDropInstalled = true;
+  const zoneUnder = (e) =>
+    e.target && e.target.closest ? e.target.closest('.media-drop-zone') : null;
+  // OS file drags carry a "Files" type; Media-tab drags only carry text/plain.
+  const isFileDrag = (e) =>
+    !!(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files'));
+  const clearHighlights = (except) => {
+    document.querySelectorAll('.media-drop-zone.media-drop-active').forEach((z) => {
+      if (z !== except) z.classList.remove('media-drop-active');
+    });
+  };
+  // Capture phase: runs before Quasar's uploader handlers, whose stopPropagation
+  // would otherwise hide these events from us.
+  document.addEventListener('dragover', (e) => {
+    const zone = zoneUnder(e);
+    if (!zone || isFileDrag(e)) return;  // file drags belong to Quasar's uploader
+    e.preventDefault();
+    e.stopImmediatePropagation();  // keep Quasar from raising its blocking overlay
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    clearHighlights(zone);
+    zone.classList.add('media-drop-active');
+  }, true);
+  document.addEventListener('dragleave', (e) => {
+    const zone = zoneUnder(e);
+    if (!zone || (e.relatedTarget && zone.contains(e.relatedTarget))) return;
+    zone.classList.remove('media-drop-active');
+  }, true);
+  document.addEventListener('drop', (e) => {
+    const zone = zoneUnder(e);
+    if (!zone) return;
+    if (isFileDrag(e)) {
+      window.__mediaDropPayload = '';  // no stale payload for Quasar-handled drops
+      return;
+    }
+    e.preventDefault();
+    zone.classList.remove('media-drop-active');
+    window.__mediaDropPayload = e.dataTransfer ? e.dataTransfer.getData('text/plain') : '';
+  }, true);
+  document.addEventListener('dragend', () => clearHighlights(null), true);
+})();
+"""
 
 
 class SegmentTab:
@@ -32,6 +96,7 @@ class SegmentTab:
         on_generate=None,
         on_history_select=None,
         on_duration_change=None,
+        on_media_drop=None,
     ) -> None:
         self._on_prompt_change_cb = on_prompt_change
         self._on_frame_upload_cb = on_frame_upload
@@ -46,6 +111,7 @@ class SegmentTab:
         self._on_generate_cb = on_generate
         self._on_history_select_cb = on_history_select
         self._on_duration_change_cb = on_duration_change
+        self._on_media_drop_cb = on_media_drop
         self._fps = 24.0
 
         with ui.column().classes('gap-2 w-full').style(
@@ -157,12 +223,14 @@ class SegmentTab:
                     with ui.tab_panel(load_tab):
                         # Upload a video directly as this segment's center (main)
                         # clip — the alternative to generating one from frames on
-                        # the other tab.
-                        self.clip_upload = ui.upload(
-                            label='Center video',
-                            auto_upload=True,
-                            on_upload=self._on_clip_upload,
-                        ).props('dense accept=.mp4,.mov,.m4v,.webm,.mkv,.avi').classes('w-full')
+                        # the other tab. The uploader also accepts clips dragged
+                        # in from the Media tab, which reuse an already-stored file.
+                        with self._build_media_drop_zone('center'):
+                            self.clip_upload = ui.upload(
+                                label='Center video',
+                                auto_upload=True,
+                                on_upload=self._on_clip_upload,
+                            ).props('dense accept=.mp4,.mov,.m4v,.webm,.mkv,.avi').classes('w-full')
 
                         # Landscape projects only: optional left/right videos to
                         # attach alongside the center one (a left/center/right
@@ -227,6 +295,12 @@ class SegmentTab:
         self.duration_input.on('keydown.up.prevent', lambda: self._step_duration(+1))
         self.duration_input.on('keydown.down.prevent', lambda: self._step_duration(-1))
 
+        # Install the Media-tab drag & drop listeners once for this client. The
+        # message is queued until the socket connects, like any element update;
+        # the listeners resolve zones at event time, so they work no matter when
+        # the Load tab's panels mount.
+        ui.run_javascript(_INSTALL_MEDIA_DROP_JS)
+
     def _build_side_slot(self, which: str) -> dict:
         """Build one optional side-video slot for the Load tab (landscape
         projects only): a preview of the attached clip with a corner delete
@@ -246,12 +320,28 @@ class SegmentTab:
                 ).props('flat dense round color=white size=sm').style(
                     'position: absolute; top: 4px; right: 4px;'
                 )
-            upload = ui.upload(
-                label=label,
-                auto_upload=True,
-                on_upload=lambda e: self._on_side_upload(which, e),
-            ).props('dense accept=.mp4,.mov,.m4v,.webm,.mkv,.avi').classes('w-full')
+            # Same Media-tab drop target as the center uploader: dropping a clip
+            # here attaches it as this segment's side video.
+            with self._build_media_drop_zone(which):
+                upload = ui.upload(
+                    label=label,
+                    auto_upload=True,
+                    on_upload=lambda e: self._on_side_upload(which, e),
+                ).props('dense accept=.mp4,.mov,.m4v,.webm,.mkv,.avi').classes('w-full')
         return {'wrapper': wrapper, 'thumb': thumb, 'delete': delete, 'upload': upload}
+
+    def _build_media_drop_zone(self, which: str):
+        """Wrap one of the Load tab's uploaders in a drop target for clips
+        dragged from the Media tab. ``which`` is 'center' / 'left' / 'right'.
+
+        The wrapper carries the ``media-drop-zone`` class that the document-
+        level capture listeners (see :data:`_INSTALL_MEDIA_DROP_JS`) use to find
+        the zone under a drag and highlight it; the Python listener then lets
+        app.py assign the dropped clip to the segment. OS file drops are
+        unaffected: Quasar's own uploader handling takes care of those."""
+        zone = ui.element('div').classes('w-full media-drop-zone')
+        zone.on('drop', lambda: self._on_media_drop(which))
+        return zone
 
     def _step_duration(self, direction: int) -> None:
         """Arrow keys move the duration by exactly one frame."""
@@ -293,6 +383,14 @@ class SegmentTab:
         if self._on_side_upload_cb is not None:
             result = self._on_side_upload_cb(which, e)
             # app.py's handler awaits file I/O; run it.
+            if hasattr(result, '__await__'):
+                await result
+
+    async def _on_media_drop(self, which: str) -> None:
+        """A clip dragged from the Media tab was dropped on a Load-tab uploader."""
+        if self._on_media_drop_cb is not None:
+            result = self._on_media_drop_cb(which)
+            # app.py's handler reads the drop payload back from the client; run it.
             if hasattr(result, '__await__'):
                 await result
 

@@ -10,9 +10,27 @@ RenderQueueTab.
 The "only rebuild when the list actually changed" check lives here, so the
 short timer that keeps this panel live stays cheap while idle without app.py
 tracking any signature state.
+
+Video rows are drag sources: dragging one onto a Load-tab uploader (see
+SegmentTab's drop zones) reuses the already-stored clip for a segment instead
+of uploading it again — the drag carries the filename as a JSON payload.
 """
 
+import json
+
 from nicegui import ui
+
+
+def _clip_drag_js(name: str) -> str:
+    """JS for a video row's ``dragstart``: put the clip on the drag with a small
+    JSON payload (kind + filename) so the Load tab's drop zones can point a
+    segment at the file already stored in clips/ — no re-upload needed."""
+    return (
+        '(e) => {'
+        f"  e.dataTransfer.setData('text/plain', JSON.stringify({{kind: 'video', name: {json.dumps(name)}}}));"
+        "  e.dataTransfer.effectAllowed = 'copy';"
+        '}'
+    )
 
 
 class MediaTab:
@@ -62,7 +80,7 @@ class MediaTab:
                 kind, url, uses = item['kind'], item['url'], item['uses']
                 with ui.row().classes('items-center w-full gap-2').style(
                     'padding: 6px 10px; background:#232328; border-radius: 6px'
-                ):
+                ) as row:
                     if kind == 'image':
                         ui.image(url).style(
                             'width:72px; height:40px; object-fit:cover; '
@@ -71,8 +89,12 @@ class MediaTab:
                     else:
                         # preload="metadata" makes the browser fetch just enough to
                         # paint the first frame as a thumbnail — no full clip download.
+                        # draggable="false" keeps the <video>'s native drag (which
+                        # would carry the media URL) from hijacking the row's own
+                        # drag-to-reuse gesture below.
                         ui.html(
                             f'<video src="{url}" preload="metadata" muted playsinline '
+                            f'draggable="false" '
                             f'style="width:72px;height:40px;object-fit:cover;'
                             f'border-radius:4px;background:#111"></video>'
                         )
@@ -92,6 +114,13 @@ class MediaTab:
                     ui.label(uses_label).classes('text-caption').style(
                         f'width: 130px; text-align: right{color}'
                     )
+
+                if kind == 'video':
+                    # Make the row a drag source for the Load tab's uploaders
+                    # (SegmentTab's drop zones); the grab cursor hints at it.
+                    row.props('draggable')
+                    row.on('dragstart', js_handler=_clip_drag_js(item['name']))
+                    row.style('cursor: grab')
 
         n_img = sum(1 for i in items if i['kind'] == 'image')
         n_vid = len(items) - n_img
