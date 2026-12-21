@@ -33,7 +33,7 @@ from backend.plan_ops import (
     resize_segment,
 )
 from backend.queue import render_queue
-from backend.render import concat_segments
+from backend.render import composite_sources, concat_segments, render_composite
 from backend.storage import (
     active_folder,
     load_plan,
@@ -80,6 +80,13 @@ def _image_name(path: str | None) -> str | None:
 
 def _image_url(name: str | None) -> str | None:
     return f'{LEGACY_IMAGE_PREFIX}{name}' if name else None
+
+
+def _clip_url(path: str | None) -> str | None:
+    """URL for a stored clip (content-addressed filename or full path)."""
+    if not path:
+        return None
+    return f'/api/projects/clips/{Path(path).name}'
 
 
 def segments_payload(plan: RenderPlan) -> list[dict]:
@@ -194,7 +201,11 @@ def build_page() -> None:
                                 on_duration_change=lambda value: on_seg_duration_change(value),
                                 on_frame_upload=lambda which, e: handle_frame_upload(which, e),
                                 on_clip_upload=lambda e: handle_clip_upload(e),
+                                on_side_upload=lambda which, e: handle_side_upload(which, e),
                                 on_remove_frame=lambda which: remove_frame(which),
+                                on_remove_side_video=lambda which: remove_side_video(which),
+                                on_mirror_toggle=lambda value: handle_mirror_toggle(value),
+                                on_render_composite=lambda: render_trio_preview(),
                                 on_copy_prev_end=lambda: copy_prev_end_frame(),
                                 on_copy_start_to_end=lambda: copy_start_to_end_frame(),
                                 on_generate=lambda: generate_selected_segment(),
@@ -343,18 +354,39 @@ def build_page() -> None:
                 # own start frame for end).
                 'show_start_copy': bool(prev_seg and prev_seg.end_image_path),
                 'show_end_copy': bool(seg.start_image_path),
+                # Optional left/right videos attached on the Load tab, plus the
+                # state of their composited trio preview.
+                'left_video_url': _clip_url(seg.left_video_path),
+                'right_video_url': _clip_url(seg.right_video_path),
+                'mirror_right': seg.mirror_right_video,
+                'composite_rendered': bool(seg.render_video_path),
             })
+            # The side-video slots are landscape-only; reflect the project's
+            # current orientation (Project tab resolution).
+            plan = load_plan()
+            segment_widget.set_landscape(plan.width > plan.height)
             timeline.set_segment_status(seg.id, seg.status)
 
-            if seg.status == 'done':
-                # Clips are content-addressed (<sha256>.mp4); fall back to the
-                # legacy segment-id name for takes rendered before that scheme.
+            # The composited trio preview (when present) is the segment's video;
+            # otherwise fall back to its rendered/uploaded center clip. Clips are
+            # content-addressed (<sha256>.mp4); fall back to the legacy
+            # segment-id name for takes rendered before that scheme. Derived
+            # renders live in renders/ — serve from whichever folder the link
+            # actually points at, so composites stored under clips/ before the
+            # renders/ split keep playing.
+            if seg.render_video_path:
+                rp = Path(seg.render_video_path)
+                src = f'/api/projects/{rp.parent.name}/{rp.name}'
+            elif seg.status == 'done':
                 clip_name = (
                     Path(seg.output_path).name if seg.output_path else f'{seg.id}.mp4'
                 )
                 src = f'/api/projects/clips/{clip_name}'
+            else:
+                src = None
+            if src is not None:
                 if state['video_src'] != src:
-                    state['video_src'] = src 
+                    state['video_src'] = src
                     preview_widget.show_clip(src)
                 # Cap playback at the segment's duration (the rendered clip may be longer).
                 preview_widget.set_end(seg.duration_seconds)
@@ -399,6 +431,12 @@ def build_page() -> None:
                     clip_names.add(Path(seg.output_path).name)
                 for take in seg.history or []:
                     clip_names.add(Path(take).name)
+                # Optional left/right videos count as uses too, so attached side
+                # clips never show up as unused orphans here. (Derived renders
+                # live in renders/, which this panel doesn't list.)
+                for used in (seg.left_video_path, seg.right_video_path):
+                    if used:
+                        clip_names.add(Path(used).name)
                 for name in clip_names:
                     clips[name] = clips.get(name, 0) + 1
             return images, clips
@@ -527,6 +565,9 @@ def build_page() -> None:
                 return
             plan.width, plan.height = w, h
             save_plan(plan)
+            # The Load tab's left/right video slots are landscape-only; show or
+            # hide them to match the new orientation right away.
+            segment_widget.set_landscape(w > h)
 
         async def handle_frame_upload(which: str, e) -> None:
             if not is_open():
@@ -577,9 +618,131 @@ def build_page() -> None:
             assign_clip(seg, str(stored))
             segment_widget.reset_upload('clip')
             save_plan(load_plan())
+            # Side videos turn the center clip into a trio — re-render the
+            # composite so it stays in sync with the new center take.
+            if seg.left_video_path or seg.right_video_path:
+                await recomposite_segment(seg, load_plan())
+                save_plan(load_plan())
             state['video_src'] = None  # force the preview to load the new clip
             show_selection()
             ui.notify("Uploaded as this segment's clip.", type='positive')
+
+        async def recomposite_segment(seg: Segment, plan: RenderPlan) -> bool:
+            """Re-render the segment's composited trio preview after its videos
+            changed (render.py does the ffmpeg work off the event loop). On
+            failure the previous composite stays linked and the error surfaces;
+            callers save the plan afterwards either way. Returns True when a
+            render was attempted without error."""
+            try:
+                await run.io_bound(render_composite, seg, plan)
+            except Exception as exc:  # noqa: BLE001 — surface ffmpeg/probe failures
+                ui.notify(f'Trio preview render failed: {exc}', type='negative')
+                return False
+            return True
+
+        async def handle_side_upload(which: str, e) -> None:
+            """Attach an optional left/right video to this segment (landscape
+            projects). Stored content-addressed in clips/ like rendered takes;
+            attached *alongside* the center clip, which it does not replace."""
+            if not is_open():
+                ui.notify('Open a project folder before adding videos.', type='warning')
+                return
+            seg = current_segment()
+            if seg is None:
+                ui.notify('Select a video segment first.', type='warning')
+                return
+            # A queued/in-flight render would replace the center clip mid-way
+            # through compositing the trio around it.
+            if seg.status in ('queued', 'rendering'):
+                ui.notify('Wait for this segment to finish rendering first.', type='warning')
+                return
+            suffix = Path(e.name).suffix.lower() or '.mp4'
+            with tempfile.NamedTemporaryFile(prefix='side-upload-', suffix=suffix) as tmp:
+                shutil.copyfileobj(e.content, tmp)
+                tmp.flush()  # save_clip reads the file from disk below
+                stored = await run.io_bound(save_clip, Path(tmp.name))
+            if which == 'left':
+                seg.left_video_path = str(stored)
+            else:
+                seg.right_video_path = str(stored)
+            segment_widget.reset_upload(which)
+            save_plan(load_plan())
+            # The trio preview is derived from the attached videos — re-render it
+            # so the segment plays as one composited clip.
+            await recomposite_segment(seg, load_plan())
+            save_plan(load_plan())
+            show_selection()
+            ui.notify(f"Attached as this segment's {which} video.", type='positive')
+
+        async def remove_side_video(which: str) -> None:
+            """Detach this segment's left/right video. Only the reference is
+            cleared — the clip file stays on disk (it may be shared). The trio
+            preview is re-composited from what remains, or cleared when fewer
+            than two videos are left."""
+            seg = current_segment()
+            if seg is None:
+                return
+            # A queued/in-flight render would replace the center clip mid-way
+            # through re-compositing the trio around it.
+            if seg.status in ('queued', 'rendering'):
+                ui.notify('Wait for this segment to finish rendering first.', type='warning')
+                return
+            if which == 'left':
+                seg.left_video_path = None
+            else:
+                seg.right_video_path = None
+            segment_widget.reset_upload(which)
+            save_plan(load_plan())
+            await recomposite_segment(seg, load_plan())
+            save_plan(load_plan())
+            show_selection()
+
+        async def handle_mirror_toggle(value: bool) -> None:
+            """Turn the right slot's mirror mode on/off for this segment. The
+            uploaded right video (if any) stays on disk untouched — mirroring
+            just stops using it while it's on. Setting the switch from
+            ``show_selection`` re-fires this; no-op when unchanged."""
+            seg = current_segment()
+            if seg is None or seg.mirror_right_video == bool(value):
+                return
+            # A queued/in-flight render would replace the center clip mid-way
+            # through re-compositing the trio around it.
+            if seg.status in ('queued', 'rendering'):
+                ui.notify('Wait for this segment to finish rendering first.', type='warning')
+                show_selection()  # restore the switch to the stored state
+                return
+            seg.mirror_right_video = bool(value)
+            save_plan(load_plan())
+            await recomposite_segment(seg, load_plan())
+            save_plan(load_plan())
+            state['video_src'] = None  # force the preview to reload the composite
+            show_selection()
+
+        async def render_trio_preview() -> None:
+            """Manual re-render of the selected segment's composited trio
+            preview — the Load tab's "Render trio preview" button (e.g. after a
+            failed automatic render)."""
+            if not is_open():
+                ui.notify('Open a project folder before rendering.', type='warning')
+                return
+            seg = current_segment()
+            if seg is None:
+                ui.notify('Select a video segment first.', type='warning')
+                return
+            if seg.status in ('queued', 'rendering'):
+                ui.notify('Wait for this segment to finish rendering first.', type='warning')
+                return
+            # Effective sources (a mirrored right slot reuses the left video).
+            attached = composite_sources(seg)
+            if len(attached) < 2:
+                ui.notify('Attach at least two videos to render a trio preview.', type='warning')
+                return
+            ok = await recomposite_segment(seg, load_plan())
+            save_plan(load_plan())
+            state['video_src'] = None  # force the preview to reload the new composite
+            show_selection()
+            if ok:
+                ui.notify('Trio preview rendered.', type='positive')
 
         def remove_frame(which: str) -> None:
             """Clear this segment's start/end frame slot and its uploader. Only the
@@ -744,7 +907,12 @@ def build_page() -> None:
             if not plan.segments:
                 ui.notify('Nothing to concat — add a segment first.', type='warning')
                 return
-            missing = [s.id for s in plan.segments if s.status != 'done']
+            # A segment counts as ready when it has a composited trio preview or
+            # a finished center clip; anything else would concat as a gap.
+            missing = [
+                s.id for s in plan.segments
+                if not s.render_video_path and s.status != 'done'
+            ]
             if missing:
                 ui.notify(f'Segments not yet rendered: {missing}', type='negative')
                 return

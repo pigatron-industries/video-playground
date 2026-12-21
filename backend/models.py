@@ -26,6 +26,29 @@ class Segment(BaseModel):
     start_image_path: str | None = None
     end_image_path: str | None = None
     source_clip_path: str | None = None
+    # Optional side videos for landscape projects: attached alongside the main
+    # clip (``output_path``) to form a left / center / right trio. Stored as
+    # content-addressed clip paths in clips/, like rendered takes. The UI only
+    # offers these slots when the project's resolution is landscape; older
+    # timeline.json files simply load without them (default None).
+    left_video_path: str | None = None
+    right_video_path: str | None = None
+    # When True, this segment's right slot renders a horizontally flipped copy
+    # of the left video (``left_video_path``) instead of an independently
+    # uploaded ``right_video_path`` — the upload stays on disk and comes back
+    # when mirroring is turned off. Needs a left video to mirror; without one
+    # the flag is inert (an uploaded right video still renders normally).
+    # backend/render.composite_sources() resolves this into render inputs.
+    mirror_right_video: bool = False
+    # The segment's single rendered preview video — one file linked per
+    # segment, played back in the preview and used by the final concat. Today
+    # backend/render.render_composite() fills it by combining the attached
+    # videos (left / center ``output_path`` / right); future
+    # editing options may render into this same field instead. The source clips
+    # stay separate on disk — only this derived video is linked here, and a new
+    # render replaces the old one (the stale file is deleted unless another
+    # segment still references it).
+    render_video_path: str | None = None
     trim_in: float | None = None
     trim_out: float | None = None
     speed_factor: float | None = None

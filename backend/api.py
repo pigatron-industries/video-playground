@@ -74,6 +74,19 @@ def get_clip(filename: str) -> FileResponse:
 
 
 # ---------------------------------------------------------------------------
+# Derived renders — content-addressed (<sha256>.mp4) videos the app rendered
+# from project media (e.g. a segment's composited trio preview), kept in
+# renders/ so they never mix with the raw clips/ folder.
+# ---------------------------------------------------------------------------
+@router.get("/projects/renders/{filename}")
+def get_render(filename: str) -> FileResponse:
+    path = project_dir() / "renders" / filename
+    if not path.exists():
+        raise HTTPException(404, "Render not found")
+    return FileResponse(path)
+
+
+# ---------------------------------------------------------------------------
 # Rendering
 # ---------------------------------------------------------------------------
 @router.post("/projects/segments/{segment_id}/render")

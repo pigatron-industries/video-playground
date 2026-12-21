@@ -9,8 +9,8 @@ from fastapi import HTTPException
 from backend.models import RenderPlan
 
 # The single active project folder for this (single-user) app session.
-# Everything — timeline.json, images/, clips/, the final video — lives
-# inside it. Set via set_active_folder (the "Open Project" flow).
+# Everything — timeline.json, images/, clips/, renders/, the final video —
+# lives inside it. Set via set_active_folder (the "Open Project" flow).
 _active_folder: Path | None = None
 
 # In-memory copy of the open project's timeline state. The file is read
@@ -50,7 +50,7 @@ def load_last_folder() -> str | None:
 
 
 def set_active_folder(path: str, *, persist: bool = True) -> Path:
-    """Point the app at a project folder, creating it (and its image/clip
+    """Point the app at a project folder, creating it (and its image/clip/render
     subfolders) if it doesn't exist yet. With ``persist`` (the default) the
     folder is also saved as the last-opened project so a restart resumes
     here. Returns the resolved folder."""
@@ -58,6 +58,7 @@ def set_active_folder(path: str, *, persist: bool = True) -> Path:
     folder = Path(path).expanduser().resolve()
     (folder / "images").mkdir(parents=True, exist_ok=True)
     (folder / "clips").mkdir(parents=True, exist_ok=True)
+    (folder / "renders").mkdir(parents=True, exist_ok=True)
     _active_folder = folder
     _plan = None  # new project — the file is (re)loaded once on first access
     if persist:
@@ -170,6 +171,22 @@ def save_clip(src: Path | str) -> Path:
     """
     src = Path(src)
     dest = project_dir() / "clips" / f"{_sha256_hex(src)}.mp4"
+    if not dest.exists():
+        shutil.copy2(src, dest)
+    return dest
+
+
+def save_render(src: Path | str) -> Path:
+    """Store a derived render (e.g. a segment's composited preview video) under
+    a content-addressed name in the project's renders/ folder.
+
+    Same scheme as :func:`save_clip`, but kept separate from clips/ so raw
+    uploads and generated takes never mix with videos the app itself rendered
+    from them — the two folders answer "what did I bring?" vs "what did the
+    app make?".
+    """
+    src = Path(src)
+    dest = project_dir() / "renders" / f"{_sha256_hex(src)}.mp4"
     if not dest.exists():
         shutil.copy2(src, dest)
     return dest
