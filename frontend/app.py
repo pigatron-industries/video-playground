@@ -448,14 +448,19 @@ def build_page() -> None:
                 return
             folder = active_folder()
             image_counts, clip_counts = _media_usage_counts(load_plan())
+            # Only real media files — skips macOS .DS_Store and other junk.
+            image_exts = {'.png', '.jpg', '.jpeg', '.webp', '.gif'}
+            video_exts = {'.mp4', '.mov', '.webm', '.mkv'}
             items = [
                 {'kind': 'image', 'name': p.name,
                  'url': f'/api/projects/images/{p.name}', 'uses': image_counts.get(p.name, 0)}
-                for p in sorted((folder / 'images').glob('*')) if p.is_file()
+                for p in sorted((folder / 'images').glob('*'))
+                if p.is_file() and p.suffix.lower() in image_exts
             ] + [
                 {'kind': 'video', 'name': p.name,
                  'url': f'/api/projects/clips/{p.name}', 'uses': clip_counts.get(p.name, 0)}
-                for p in sorted((folder / 'clips').glob('*')) if p.is_file()
+                for p in sorted((folder / 'clips').glob('*'))
+                if p.is_file() and p.suffix.lower() in video_exts
             ]
             media_widget.set_items(items)
 
