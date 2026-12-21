@@ -14,7 +14,7 @@ def timeline_height(visible_tracks: int) -> int:
 
 class Timeline(Element, component='timeline.js'):
     def __init__(self, *, tracks=None, segment_status=None, segment_prompts=None,
-                 on_select=None, on_resize=None, on_reorder=None):
+                 on_select=None, on_resize=None, on_reorder=None, on_seek=None):
         super().__init__()
         # One row per track: {segments: [{id, duration}], hidden}. Hidden rows
         # (e.g. the right track while mirroring) stay in the list so the track
@@ -23,12 +23,15 @@ class Timeline(Element, component='timeline.js'):
         self._props['segmentStatus'] = segment_status or {}    # segId -> status
         self._props['segmentPrompts'] = segment_prompts or {}  # segId -> has prompt
         self._props['selected'] = None                         # {'track': int, 'id': str|None} | None
+        self._props['cursor'] = None                           # playhead time (s) | None
         if on_select:
             self.on('select', on_select)    # e.args = {'track': int, 'id': str | None}
         if on_resize:
             self.on('resize', on_resize)    # e.args = {'track': int, 'id': str, 'duration': float}
         if on_reorder:
             self.on('reorder', on_reorder)  # e.args = {'track': int, 'from': int, 'to': int}
+        if on_seek:
+            self.on('seek', on_seek)        # e.args = {'t': float} — ruler scrub
 
     def load(self, tracks, statuses, prompts):
         """Replace everything in one round trip."""
@@ -62,4 +65,11 @@ class Timeline(Element, component='timeline.js'):
         is None. ``track_idx=None`` clears the highlight entirely."""
         self._props['selected'] = (None if track_idx is None
                                    else {'track': int(track_idx), 'id': seg_id})
+        self.update()
+
+    def set_cursor(self, t):
+        """Move the playhead to ``t`` seconds (None hides it). While the user is
+        scrubbing the ruler the widget keeps its own local value until this one
+        converges with it, so pushes never make the playhead flicker back."""
+        self._props['cursor'] = None if t is None else float(t)
         self.update()

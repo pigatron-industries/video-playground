@@ -1,0 +1,41 @@
+from nicegui.element import Element
+
+
+class Compositor(Element, component='compositor.js'):
+    """Live multi-track preview: one video slot per visible track (left / main
+    / right thirds), all driven by a single global playhead time.
+
+    Python owns the plan and pushes slot payloads (see app.slots_payload);
+    the widget owns playback — seeking, boundary src swaps, mirror flipping and
+    the play/pause/loop toolbar are all client-side. The only event it emits is
+    ``tick {t}`` while playing, which app.py forwards to the timeline so the
+    playhead follows along."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._props['slots'] = []
+        # {t, seq}: seq makes every seek push distinct, so re-seeking to a time
+        # the widget already sits at still lands (its internal clock may have
+        # moved on via playback since).
+        self._seek_seq = 0
+        self._props['cursor'] = {'t': 0.0, 'seq': 0}
+
+    def load(self, slots, cursor: float | None = None) -> None:
+        """Replace the slot payload (and optionally re-seek) in one round trip."""
+        self._props['slots'] = list(slots)
+        if cursor is not None:
+            self.seek(cursor)
+        else:
+            self.update()
+
+    def set_slots(self, slots) -> None:
+        """Push a fresh slot payload — e.g. after a clip finished rendering."""
+        self._props['slots'] = list(slots)
+        self.update()
+
+    def seek(self, t: float) -> None:
+        """Move the playhead to ``t`` seconds (clamped client-side to the
+        longest track)."""
+        self._seek_seq += 1
+        self._props['cursor'] = {'t': round(float(t), 3), 'seq': self._seek_seq}
+        self.update()

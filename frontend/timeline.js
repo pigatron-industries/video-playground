@@ -5,10 +5,14 @@
 // *within that row*; hidden rows (e.g. the right track while mirroring) stay in
 // the array so event track indices keep pointing at the right plan track.
 // segmentStatus / segmentPrompts are flat maps keyed by segment id (ids are
-// unique project-wide). selected is {track, id} or null.
+// unique project-wide). selected is {track, id} or null. cursor is the playhead
+// time in seconds (or null to hide it) — dragging the ruler band moves it
+// locally and emits 'seek' (throttled while dragging, always on release).
 // Events out: 'select' ({track, id}), 'resize' ({track, id, duration}),
-// 'reorder' ({track, from, to}). Continuous mousemove while dragging stays local
-// to the widget; only settled actions (mouseup after a drag, clicking) emit events.
+// 'reorder' ({track, from, to}), 'seek' ({t}). Continuous mousemove while
+// dragging stays local to the widget; only settled actions (mouseup after a
+// drag, clicking) emit events — seeks are the exception, streamed so the
+// compositor preview can follow the scrub.
 
 const PPS = 40;
 const LEFT = 56;         // gutter width — room for the track labels
@@ -20,6 +24,7 @@ const EDGE_TOL = 10;      // grab tolerance (px) for a segment's right edge
 const MIN_DURATION = 0.5; // keep in sync with backend/plan_ops.py
 const MIN_VISIBLE = 30;   // the ruler always spans at least this many seconds
 const TAIL_PAD = 20;      // empty room after the last segment (seconds)
+const SEEK_EMIT_MS = 80;  // throttle for 'seek' events streamed while scrubbing
 
 // Row labels by track position (index 0 = main, 1 = left/side, 2 = right/side).
 const TRACK_LABELS = ['Main', 'Left', 'Right'];
@@ -51,6 +56,7 @@ export default {
     segmentStatus:  { type: Object, default: () => ({}) }, // segment id -> status
     segmentPrompts: { type: Object, default: () => ({}) }, // segment id -> has prompt
     selected:       { type: Object, default: null },       // {track, id} | null
+    cursor:         { type: Number, default: null },       // playhead time (s) | null
   },
 
   data() {
@@ -75,6 +81,12 @@ export default {
       downX: 0,
       downY: 0,
       suppressNextClick: false,
+      // Playhead scrub (ruler band): the locally-dragged time. Kept until the
+      // cursor prop catches up with it, so the playhead never flickers back to
+      // a stale value between mouseup and the server echo.
+      scrubbing: false,
+      scrubT: null,
+      lastSeekEmit: 0,
     };
   },
 
@@ -98,6 +110,24 @@ export default {
     segmentStatus:  { handler() { this.draw(); }, deep: true },
     segmentPrompts: { handler() { this.draw(); }, deep: true },
     selected:       { handler() { this.draw(); }, deep: true },
+    cursor(v) {
+      // A prop push far from the locally-scrubbed time takes over (playhead
+      // follow during playback, selection jumps); anything close is just the
+      // echo of our own seek — keep the local value until it converges.
+      if (this.scrubT != null && v != null && Math.abs(v - this.scrubT) >= 0.15) {
+        this.scrubT = null;
+      }
+      this.draw();
+    },
+  },
+
+  computed: {
+    // The playhead time to draw: the locally-scrubbed value while dragging,
+    // otherwise whatever Python pushed. Null hides the playhead entirely.
+    effCursor() {
+      if (this.scrubT != null) return this.scrubT;
+      return this.cursor != null ? this.cursor : null;
+    },
   },
 
   mounted() {
@@ -243,6 +273,30 @@ export default {
       for (const row of this.visRows()) {
         this.drawTrackRow(row.tIdx, row.top);
       }
+
+      this.drawPlayhead();
+    },
+
+    // Vertical playhead line across all rows + a knob on the ruler baseline.
+    drawPlayhead() {
+      const t = this.effCursor;
+      if (t == null) return;
+      const ctx = this.ctx;
+      const rows = this.visRows();
+      const bottom = rows.length ? rows[rows.length - 1].top + SEG_H : RULER_Y;
+      const x = this.timeToX(t);
+      ctx.save();
+      ctx.strokeStyle = '#4dd0e1';
+      ctx.fillStyle = '#4dd0e1';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(x, 6);
+      ctx.lineTo(x, bottom + 8);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(x, RULER_Y, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
     },
 
     drawTrackRow(tIdx, top) {
@@ -365,6 +419,18 @@ export default {
     emitResize(track, id, duration) { this.$emit('resize', { track, id, duration }); },
     emitReorder(track, from, to) { this.$emit('reorder', { track, from, to }); },
 
+    // Scrub seeks stream to Python (throttled while dragging) so the
+    // compositor preview follows the playhead; `force` bypasses the throttle.
+    clampScrub(x) {
+      return Math.min(this.xToTime(x), Math.max(this.maxTotal(), 0));
+    },
+    emitSeek(force) {
+      const now = performance.now();
+      if (!force && now - this.lastSeekEmit < SEEK_EMIT_MS) return;
+      this.lastSeekEmit = now;
+      this.$emit('seek', { t: round3(this.scrubT != null ? this.scrubT : 0) });
+    },
+
     // ---- mouse handling ---------------------------------------------------
     pos(e) {
       const r = this.$refs.canvas.getBoundingClientRect();
@@ -376,6 +442,18 @@ export default {
       this.downX = x;
       this.downY = y;
       this.resizeMoved = false;
+
+      // Ruler band (above the rows) -> scrub the playhead. Starts immediately
+      // so a plain click seeks too; dragging streams 'seek' events.
+      if (y < SEG_TOP - 6) {
+        this.scrubbing = true;
+        this.scrubT = this.clampScrub(x);
+        this.lastSeekEmit = 0;
+        this.emitSeek(true);
+        this.draw();
+        if (this.$refs.canvas) this.$refs.canvas.style.cursor = 'ew-resize';
+        return;
+      }
 
       // Grabbed a segment's right edge -> resize it (selection is unchanged).
       const h = this.findResizeHandleAt(x, y);
@@ -404,6 +482,13 @@ export default {
     onMove(e) {
       const { x, y } = this.pos(e);
       const canvas = this.$refs.canvas;
+
+      if (this.scrubbing) {
+        this.scrubT = this.clampScrub(x);
+        this.emitSeek(false);  // throttled — the preview follows along
+        this.draw();
+        return;
+      }
 
       if (this.resizeId !== null) {
         this.resizeMoved = true;
@@ -447,12 +532,24 @@ export default {
         return;
       }
 
-      if (this.findResizeHandleAt(x, y)) canvas.style.cursor = 'ew-resize';
+      if (y < SEG_TOP - 6) canvas.style.cursor = 'ew-resize';  // ruler band: scrubbable
+      else if (this.findResizeHandleAt(x, y)) canvas.style.cursor = 'ew-resize';
       else if (this.findSegAt(x, y)) canvas.style.cursor = 'grab';
       else canvas.style.cursor = 'default';
     },
 
     onUp() {
+      if (this.scrubbing) {
+        this.scrubbing = false;
+        this.emitSeek(true);  // the settled position always lands
+        // The click that follows a scrub must not select whatever row band the
+        // pointer happens to be over. scrubT stays until the cursor prop echo
+        // converges (see the watcher), so the playhead doesn't flicker back.
+        this.suppressNextClick = true;
+        if (this.$refs.canvas) this.$refs.canvas.style.cursor = 'default';
+        return;
+      }
+
       if (this.resizeId !== null) {
         const id = this.resizeId;
         const track = this.resizeTrack;

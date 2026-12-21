@@ -1,0 +1,290 @@
+// Live multi-track preview compositor for NiceGUI (loaded via
+// `Element, component='compositor.js'`).
+//
+// Python owns the plan; this widget owns playback. Props in: slots ([{label,
+// mirror, segments:[{id, duration, url, status}]})] — one slot per visible
+// track in display order (left / main / right thirds), each segment carrying
+// its clip URL (null until rendered) and render status; cursor is an external
+// seek target {t, seq} — seq makes every push distinct so re-seeking to the
+// same time still lands. Events out: 'tick' ({t}) while playing, so app.py can
+// drive the timeline playhead.
+//
+// Tracks run concurrently from t=0 within their own row, so one global time
+// maps directly onto every slot: find the segment whose span contains t and
+// show that clip seeked to t - start. Scrubbing is instant — nothing is
+// pre-rendered; crossing a segment boundary just swaps src. A track past its
+// last segment freezes on its final frame; mirror slots render the same clips
+// CSS-flipped.
+
+const SEEK_EPS = 0.3;      // ignore sub-0.3s drift when re-seeking mid-playback
+const TICK_MS = 200;       // playhead-follow emit interval while playing
+const TIME_TEXT_MS = 100;  // toolbar time readout refresh interval
+
+const round3 = v => Math.round(v * 1000) / 1000;
+
+export default {
+  template: `
+    <div style="width:100%;height:100%;display:flex;flex-direction:column;
+                background:#1a1a1e;box-sizing:border-box">
+      <div style="display:flex;align-items:center;gap:6px;padding:4px 8px;
+                  border-bottom:1px solid #34343c;flex-shrink:0">
+        <button @click="togglePlay" :title="playing ? 'Pause' : 'Play'"
+                style="background:#2b2b31;color:#c9c9d2;border:1px solid #3a3a42;
+                       border-radius:6px;width:30px;height:24px;font-size:10px;
+                       cursor:pointer;line-height:1;padding:0">
+          {{ playing ? '❚❚' : '▶' }}
+        </button>
+        <button @click="loop = !loop" title="Loop playback"
+                style="background:#2b2b31;border:1px solid #3a3a42;border-radius:6px;
+                       width:30px;height:24px;font-size:13px;cursor:pointer;line-height:1;padding:0"
+                :style="{color: loop ? '#4dd0e1' : '#c9c9d2',
+                         borderColor: loop ? '#4dd0e1' : '#3a3a42'}">↻</button>
+        <span style="margin-left:auto;color:#8b8b95;font-size:12px;
+                     font-variant-numeric:tabular-nums">{{ timeText }}</span>
+      </div>
+      <div v-if="!slotList.length"
+           style="flex:1;display:flex;align-items:center;justify-content:center;
+                  color:#55555e;font-size:13px">
+        Open a project to preview it here.
+      </div>
+      <div v-else style="flex:1;display:flex;min-height:0;gap:2px;padding:6px">
+        <div v-for="(slot, i) in slotList" :key="i"
+             style="position:relative;flex:1 1 0;min-width:0;display:flex;
+                    background:#000;border-radius:4px;overflow:hidden">
+          <video ref="videos" muted playsinline preload="auto"
+                 @loadedmetadata="onMeta"
+                 :style="{width:'100%',height:'100%',objectFit:'contain',
+                          transform: slot.mirror ? 'scaleX(-1)' : 'none'}"></video>
+          <div v-if="overlays[i]"
+               style="position:absolute;inset:0;display:flex;align-items:center;
+                      justify-content:center;color:#8b8b95;font-size:12px;text-align:center;
+                      padding:8px;background:rgba(17,17,17,0.72)">
+            {{ overlays[i] }}
+          </div>
+          <div style="position:absolute;top:4px;left:6px;color:#c9c9d2;font-size:10px;
+                      background:rgba(0,0,0,0.55);padding:1px 6px;border-radius:8px;
+                      pointer-events:none">
+            {{ slot.label }}
+          </div>
+        </div>
+      </div>
+    </div>
+  `,
+
+  props: {
+    slots:  { type: Array,  default: () => [] },  // [{label, mirror, segments}]
+    cursor: { type: Object, default: null },      // {t, seq} | null — external seek target
+  },
+
+  data() {
+    return {
+      playing: false,
+      loop: false,
+      t: 0,                       // the one global playhead time (seconds)
+      timeText: '0.0s / 0.0s',
+      overlays: [],               // per-slot placeholder text (null = show video)
+      lastCursorSeq: -1,          // highest cursor.seq already applied
+    };
+  },
+
+  computed: {
+    slotList() { return this.slots || []; },
+    // Playback runs until the longest track ends.
+    maxEnd() {
+      let m = 0;
+      for (const s of this.slotList) m = Math.max(m, this.endOf(s));
+      return m;
+    },
+  },
+
+  watch: {
+    slots: {
+      handler(v) {
+        const next = JSON.stringify(v || []);
+        if (next === this._slotsJson) return;  // echo guard — nothing actually changed
+        this._slotsJson = next;
+        // Content can shrink under the playhead (deletes, shorter segments):
+        // pull it back so the preview doesn't sit past the end.
+        if (this.t > this.maxEnd) this.t = this.maxEnd;
+        // Watchers run *before* the re-render, so the video elements for a new
+        // slot count don't exist yet — apply once the DOM has caught up.
+        this.$nextTick(() => this.applyAll(true));
+        this.refreshTimeText();
+      },
+      immediate: true,
+      deep: true,
+    },
+    cursor(v) {
+      if (!v || v.seq === undefined || v.seq <= this.lastCursorSeq) return;
+      this.lastCursorSeq = v.seq;
+      const t = Math.max(0, Math.min(Number(v.t) || 0, this.maxEnd));
+      if (Math.abs(t - this.t) < 0.01 && !this.playing) return;  // already there
+      this.t = t;
+      this.$nextTick(() => this.applyAll(true));  // see the slots watcher note
+      this.refreshTimeText();
+    },
+  },
+
+  mounted() {
+    this.applyAll(true);
+    this.refreshTimeText();
+  },
+
+  beforeUnmount() {
+    this.stopPlayback(false);
+  },
+
+  methods: {
+    // ---- layout -----------------------------------------------------------
+    // One slot's segments laid end to end from t=0 within that track.
+    layoutOf(slot) {
+      let t = 0;
+      return (slot.segments || []).map(s => {
+        const start = t;
+        t = round3(t + s.duration);
+        return { ...s, start, end: t };
+      });
+    },
+
+    endOf(slot) {
+      const l = this.layoutOf(slot);
+      return l.length ? l[l.length - 1].end : 0;
+    },
+
+    // The segment of one slot covering global time t (with its local offset),
+    // or null when t is past the track's end.
+    targetFor(slot, t) {
+      for (const s of this.layoutOf(slot)) {
+        if (t >= s.start && t < s.end - 1e-6) return { ...s, offset: t - s.start };
+      }
+      return null;
+    },
+
+    // ---- applying time to the video elements ------------------------------
+    blank(v) {
+      v.pause();
+      if (v._curSrc) {
+        v.removeAttribute('src');
+        v.load();
+        v._curSrc = null;
+        v._pendingSeek = null;
+      }
+    },
+
+    applyAll(hard) {
+      const vids = this.$refs.videos || [];
+      const overlays = [];
+      this.slotList.forEach((slot, i) => {
+        const v = vids[i];
+        if (!v) { overlays.push(null); return; }
+        const segs = slot.segments || [];
+        if (!segs.length) {
+          this.blank(v);
+          overlays.push('No segments');
+          return;
+        }
+        const target = this.targetFor(slot, this.t);
+        if (target == null) {
+          // Past this track's end: freeze on the last frame when it was showing
+          // something, otherwise stay blank.
+          if (!v._curSrc) overlays.push('—');
+          else { v.pause(); overlays.push(null); }
+          return;
+        }
+        if (!target.url) {
+          this.blank(v);
+          const st = target.status;
+          overlays.push(st === 'queued' || st === 'rendering' ? 'Rendering…'
+                        : st === 'error' ? 'Render failed' : 'No clip yet');
+          return;
+        }
+        overlays.push(null);
+        if (v._curSrc !== target.url) {
+          // Boundary crossed (or a fresh clip): swap src and seek once the new
+          // file's metadata lands.
+          v.setAttribute('src', target.url);
+          v._curSrc = target.url;
+          v._pendingSeek = Math.max(0, Math.min(target.offset, target.duration));
+          v.load();
+        } else {
+          const want = Math.max(0, Math.min(target.offset, target.duration));
+          if (hard || Math.abs(v.currentTime - want) > SEEK_EPS) {
+            if (v.readyState >= 1) v.currentTime = want;
+            else v._pendingSeek = want;
+          }
+        }
+        if (!this.playing) v.pause();
+      });
+      // Only replace the overlay array when its text actually changed — this
+      // runs every animation frame during playback.
+      const nextJson = JSON.stringify(overlays);
+      if (nextJson !== this._overlayJson) {
+        this._overlayJson = nextJson;
+        this.overlays = overlays;
+      }
+    },
+
+    onMeta(e) {
+      // A seek requested before the new clip's metadata existed can land now.
+      const v = e.target;
+      if (v._pendingSeek != null) {
+        try { v.currentTime = Math.min(v._pendingSeek, v.duration || Infinity); } catch (_) { /* not seekable yet */ }
+        v._pendingSeek = null;
+      }
+    },
+
+    // ---- playback ----------------------------------------------------------
+    togglePlay() {
+      if (this.playing) { this.stopPlayback(true); return; }
+      if (!this.maxEnd) return;  // nothing to play
+      if (this.t >= this.maxEnd - 1e-6) {  // finished earlier — replay from the top
+        this.t = 0;
+        this.applyAll(true);
+      }
+      this.playing = true;
+      this._lastFrame = performance.now();
+      this._lastTick = 0;
+      this._raf = requestAnimationFrame(this._frame);
+    },
+
+    _frame(now) {
+      if (!this.playing) return;
+      const dt = (now - this._lastFrame) / 1000;
+      this._lastFrame = now;
+      this.t += dt;
+      if (this.t >= this.maxEnd) {
+        if (this.loop) {
+          this.t = 0;
+          this.applyAll(true);
+        } else {
+          this.t = this.maxEnd;
+          this.stopPlayback(true);
+          return;
+        }
+      }
+      this.applyAll(false);  // drift-tolerant seek + boundary src swaps
+      if (now - (this._lastText || 0) > TIME_TEXT_MS) {
+        this.refreshTimeText();
+        this._lastText = now;
+      }
+      if (now - this._lastTick > TICK_MS) {
+        this._lastTick = now;
+        this.$emit('tick', { t: round3(this.t) });
+      }
+      this._raf = requestAnimationFrame(this._frame);
+    },
+
+    stopPlayback(emitFinal) {
+      const wasPlaying = this.playing;
+      this.playing = false;
+      if (this._raf) cancelAnimationFrame(this._raf);
+      for (const v of this.$refs.videos || []) v.pause();
+      this.refreshTimeText();
+      if (emitFinal && wasPlaying) this.$emit('tick', { t: round3(this.t) });
+    },
+
+    refreshTimeText() {
+      this.timeText = `${this.t.toFixed(1)}s / ${this.maxEnd.toFixed(1)}s`;
+    },
+  },
+};

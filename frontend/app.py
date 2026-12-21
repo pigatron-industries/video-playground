@@ -46,8 +46,8 @@ from backend.storage import (
     save_plan,
     set_active_folder,
 )
+from frontend.compositor import Compositor
 from frontend.media_tab import MediaTab
-from frontend.preview_tab import PreviewTab
 from frontend.project_tab import ProjectTab
 from frontend.render_queue_tab import RenderQueueTab
 from frontend.segment_tab import SegmentTab
@@ -163,6 +163,49 @@ def prompts_payload(plan: RenderPlan) -> dict[str, bool]:
     return {s.id: bool(s.prompt) for s in all_segments(plan)}
 
 
+def clip_url(seg: Segment) -> str | None:
+    """URL of a segment's rendered/uploaded clip, or None when it has none yet.
+    Clips are content-addressed (<sha256>.mp4); fall back to the legacy
+    segment-id name for takes rendered before that scheme."""
+    if seg.status == 'done' and seg.output_path:
+        name = Path(seg.output_path).name or f'{seg.id}.mp4'
+        return f'/api/projects/clips/{name}'
+    return None
+
+
+def compositor_slots(plan: RenderPlan | None) -> list[dict]:
+    """RenderPlan -> the compositor widget's slot payload, in screen order.
+
+    Tracks are positional (0 Main, 1 Left, 2 Right — see models.Track), so the
+    slots run [Left, Main, Right]; a one-track project gets a single full-width
+    Main slot. With mirror-right on, the right slot is a flipped copy of the
+    left track's clips instead of an independent third track (the timeline
+    hides that row for the same reason). Each segment carries its clip URL
+    (null until rendered) and render status so the widget can show placeholders."""
+    if not plan or not plan.tracks:
+        return []
+
+    def seg_list(track: Track) -> list[dict]:
+        return [
+            {'id': s.id, 'duration': round(s.duration_seconds, 3),
+             'url': clip_url(s), 'status': s.status}
+            for s in track.segments
+        ]
+
+    left = plan.tracks[1] if len(plan.tracks) >= 2 else None
+    right = plan.tracks[2] if len(plan.tracks) >= 3 and not mirror_flag(plan) else None
+    slots: list[dict] = []
+    if left is not None:
+        slots.append({'label': 'Left', 'mirror': False, 'segments': seg_list(left)})
+    slots.append({'label': 'Main', 'mirror': False, 'segments': seg_list(plan.tracks[0])})
+    if mirror_flag(plan):
+        # Flipped copy of the left track — same clips, CSS-mirrored by the widget.
+        slots.append({'label': 'Mirror', 'mirror': True, 'segments': seg_list(left)})
+    elif right is not None:
+        slots.append({'label': 'Right', 'mirror': False, 'segments': seg_list(right)})
+    return slots
+
+
 def selection_target(ordered_ids: list[str], current_id: str | None, direction: int) -> str | None:
     """Which segment an arrow-key press should select.
 
@@ -237,13 +280,13 @@ def build_page() -> None:
             """
         )
 
-        # Per-page working state: just the selection (track + optional segment)
-        # and the previewed clip. The segments themselves live in the plan
-        # (storage.load_plan()).
+        # Per-page working state: just the selection (track + optional segment),
+        # plus a dedupe blob for the compositor payload. The segments themselves
+        # live in the plan (storage.load_plan()).
         state = {
             'sel_track': None,  # selected track index, or None
             'sel_id': None,     # selected segment id on that track, or None
-            'video_src': None,
+            'comp_blob': None,  # last slot payload sent to the compositor (JSON)
         }
 
         def is_open() -> bool:
@@ -325,7 +368,10 @@ def build_page() -> None:
                         'flex: 1 1 auto; min-height: 0;'
                     ).classes('w-full'):
                         with ui.tab_panel(preview_tab):
-                            preview_widget = PreviewTab()
+                            # Sized like the timeline widget: the panel is a
+                            # flex box, so the component fills it explicitly.
+                            compositor = Compositor().style(
+                                'width: 100%; height: 100%; min-width: 0;')
                         with ui.tab_panel(queue_tab):
                             queue_widget = RenderQueueTab()
                         with ui.tab_panel(media_tab):
@@ -406,6 +452,16 @@ def build_page() -> None:
                 return ''
             return f'{span[0]:.1f}s → {span[1]:.1f}s · {seg.duration_seconds:.1f}s'
 
+        def push_compositor(plan: RenderPlan | None) -> None:
+            """Send the compositor its slot payload — skipped when nothing in it
+            changed, so it is cheap enough to call from every refresh path."""
+            slots = compositor_slots(plan)
+            blob = json.dumps(slots, sort_keys=True)
+            if blob == state['comp_blob']:
+                return
+            state['comp_blob'] = blob
+            compositor.set_slots(slots)
+
         def push_timeline(plan: RenderPlan) -> None:
             """Python-initiated change: send the whole layout to the widget."""
             timeline.load(
@@ -415,17 +471,26 @@ def build_page() -> None:
             )
             set_timeline_box_height(plan)
             total_label.text = f'Total {plan.duration:.1f}s'
+            push_compositor(plan)
 
         # ------------------------------------------------------------------
         # Selection -> sidebar
         # ------------------------------------------------------------------
         def select(track_idx: int | None, seg_id: str | None = None) -> None:
             """Select a track (and optionally a segment on it). ``track_idx=None``
-            clears the selection entirely."""
+            clears the selection entirely. Selecting a real segment also moves
+            the playhead to its start, so the preview shows what's selected."""
             state['sel_track'] = track_idx
             state['sel_id'] = seg_id if track_idx is not None else None
             timeline.select(track_idx, seg_id)
             show_selection()
+            if track_idx is not None and seg_id is not None:
+                plan = load_plan()
+                span = plan.tracks[track_idx].span_of(seg_id) if \
+                    0 <= track_idx < len(plan.tracks) else None
+                if span is not None:
+                    compositor.seek(span[0])
+                    timeline.set_cursor(span[0])
 
         def show_selection() -> None:
             seg = find_segment(state['sel_id'])
@@ -441,7 +506,6 @@ def build_page() -> None:
                 left_tabs.set_value(project_tab)
                 segment_widget.hide()
                 no_selection_label.visible = True
-                preview_widget.clear()
                 return
 
             segment_tab.visible = True
@@ -472,24 +536,6 @@ def build_page() -> None:
                 'show_end_copy': bool(seg.start_image_path),
             })
             timeline.set_segment_status(seg.id, seg.status)
-
-            # The segment's rendered/uploaded clip is its video. Clips are
-            # content-addressed (<sha256>.mp4); fall back to the legacy
-            # segment-id name for takes rendered before that scheme.
-            if seg.status == 'done' and seg.output_path:
-                clip_name = Path(seg.output_path).name or f'{seg.id}.mp4'
-                src = f'/api/projects/clips/{clip_name}'
-            else:
-                src = None
-            if src is not None:
-                if state['video_src'] != src:
-                    state['video_src'] = src
-                    preview_widget.show_clip(src)
-                # Cap playback at the segment's duration (the rendered clip may be longer).
-                preview_widget.set_end(seg.duration_seconds)
-            else:
-                state['video_src'] = None
-                preview_widget.clear()
 
         def refresh_status(seg_id: str) -> None:
             """Mirror a segment's render status onto its canvas block and, if it's the
@@ -592,9 +638,22 @@ def build_page() -> None:
             push_timeline(plan)
             select(t_idx, plan.tracks[t_idx].segments[to_idx].id)
 
+        def on_seek(e) -> None:
+            """Ruler scrub: move the preview playhead. The selection stays put —
+            with concurrent tracks there isn't a single segment 'under' the
+            cursor, and scrubbing shouldn't steal focus from what's edited."""
+            compositor.seek(float(e.args['t']))
+
+        def on_tick(e) -> None:
+            """Playback position reported by the compositor while it plays —
+            keep the timeline playhead in step with it."""
+            timeline.set_cursor(float(e.args['t']))
+
         timeline.on('select', on_select)
         timeline.on('resize', on_resize)
         timeline.on('reorder', on_reorder)
+        timeline.on('seek', on_seek)
+        compositor.on('tick', on_tick)
 
         # ------------------------------------------------------------------
         # Keyboard navigation — left/right arrows move the segment selection
@@ -667,7 +726,6 @@ def build_page() -> None:
             if resize_segment(plan, seg.id, float(value)):
                 save_plan(plan)
                 push_timeline(plan)
-                preview_widget.set_end(seg.duration_seconds)
             # Show the frame-snapped value (also covers clamping to MIN_DURATION).
             segment_widget.set_duration(seg.duration_seconds)
 
@@ -681,15 +739,18 @@ def build_page() -> None:
             timeline.set_segment_prompts(prompts_payload(plan))
 
         def on_history_select(path) -> None:
-            """Preview an earlier take of the selected segment."""
+            """Make an earlier take of the selected segment its current clip —
+            the compositor then previews it in place. Non-destructive: the take
+            that was current moves to the front of the history."""
             if not path or state['sel_id'] is None:
                 return
             seg = current_segment()
-            url = f'/api/projects/clips/{Path(path).name}'
-            state['video_src'] = url
-            preview_widget.show_clip(url)
-            if seg is not None:
-                preview_widget.set_end(seg.duration_seconds)
+            if seg is None:
+                return
+            assign_clip(seg, str(path))
+            save_plan(load_plan())
+            push_compositor(load_plan())
+            show_selection()  # status text + history options reflect the swap
 
         def on_resolution_change(value) -> None:
             """Persist the project's generation resolution (Project tab)."""
@@ -788,7 +849,7 @@ def build_page() -> None:
             assign_clip(seg, str(stored))
             segment_widget.reset_upload('clip')
             save_plan(load_plan())
-            state['video_src'] = None  # force the preview to load the new clip
+            push_compositor(load_plan())  # the new clip shows in the preview at once
             show_selection()
             ui.notify("Uploaded as this segment's clip.", type='positive')
 
@@ -827,7 +888,7 @@ def build_page() -> None:
                 return
             assign_clip(seg, str(clip_path))
             save_plan(load_plan())
-            state['video_src'] = None  # force the preview to load the new clip
+            push_compositor(load_plan())  # the reused clip shows in the preview at once
             show_selection()
             ui.notify("Reused as this segment's clip.", type='positive')
 
@@ -888,7 +949,7 @@ def build_page() -> None:
                 return
             save_plan(plan)
             push_timeline(plan)
-            select(copy.id)
+            select(plan.track_index_of(copy.id), copy.id)
             ui.notify('Duplicated — the copy sits right after the original.', type='positive')
 
         def insert_segment() -> None:
@@ -933,7 +994,6 @@ def build_page() -> None:
                 ui.notify('That segment no longer exists on the timeline.', type='negative')
                 return
             save_plan(plan)
-            state['video_src'] = None
             push_timeline(plan)
             track = plan.tracks[t_idx]
             if track.segments:
@@ -984,7 +1044,7 @@ def build_page() -> None:
 
             seg = find_segment(seg_id)
             if seg and seg.status == 'done':
-                state['video_src'] = None  # force the preview to reload the new clip
+                push_compositor(load_plan())  # the fresh clip is previewable at once
                 if state['sel_id'] == seg_id:
                     show_selection()
                 ui.notify('Segment rendered.', type='positive')
@@ -1029,7 +1089,6 @@ def build_page() -> None:
         def load_project_into_ui() -> None:
             plan = load_plan()
             folder_label.text = str(active_folder())
-            state['video_src'] = None
             # Reflect the stored resolution in the dropdown. If it isn't one of
             # the offered presets, snap to the default and normalize the plan.
             res_label = RES_BY_SIZE.get((plan.width, plan.height))
@@ -1042,6 +1101,9 @@ def build_page() -> None:
             project_widget.set_tracks(len(plan.tracks), mirror_flag(plan))
             push_timeline(plan)
             select(None)
+            # A fresh project starts with the playhead at zero.
+            compositor.seek(0.0)
+            timeline.set_cursor(0.0)
 
         async def open_project() -> None:
             # Server-side folder dialog (see path_picker.py) — the browser can't
@@ -1057,10 +1119,13 @@ def build_page() -> None:
             ui.notify(f'Opened project: {folder}', type='positive')
 
         # Keep the Render Queue and Media tabs live (each widget only rebuilds
-        # when its list actually changes, so this is cheap while idle).
+        # when its list actually changes, so this is cheap while idle), and give
+        # the compositor the same treatment — it dedupes on the payload, so a
+        # render finishing in the background shows up here without any handler.
         def refresh_live_panels() -> None:
             refresh_queue_panel()
             refresh_media_panel()
+            push_compositor(load_plan() if is_open() else None)
 
         ui.timer(0.5, refresh_live_panels)
 
