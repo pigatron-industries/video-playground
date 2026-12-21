@@ -13,6 +13,11 @@ def new_segment_id() -> str:
 # an integer frame count when creating or resizing segments.
 DEFAULT_FPS = 24.0
 
+# The most tracks the UI offers in project settings (1-3, default 1). The model
+# itself doesn't enforce a cap so hand-edited files still load; the Project tab
+# is where the limit lives.
+MAX_TRACKS = 3
+
 
 class Segment(BaseModel):
     id: str = Field(default_factory=new_segment_id)
@@ -26,35 +31,14 @@ class Segment(BaseModel):
     start_image_path: str | None = None
     end_image_path: str | None = None
     source_clip_path: str | None = None
-    # Optional side videos for landscape projects: attached alongside the main
-    # clip (``output_path``) to form a left / center / right trio. Stored as
-    # content-addressed clip paths in clips/, like rendered takes. The UI only
-    # offers these slots when the project's resolution is landscape; older
-    # timeline.json files simply load without them (default None).
-    left_video_path: str | None = None
-    right_video_path: str | None = None
-    # When True, this segment's right slot renders a horizontally flipped copy
-    # of the left video (``left_video_path``) instead of an independently
-    # uploaded ``right_video_path`` — the upload stays on disk and comes back
-    # when mirroring is turned off. Needs a left video to mirror; without one
-    # the flag is inert (an uploaded right video still renders normally).
-    # backend/render.composite_sources() resolves this into render inputs.
-    mirror_right_video: bool = False
-    # The segment's single rendered preview video — one file linked per
-    # segment, played back in the preview and used by the final concat. Today
-    # backend/render.render_composite() fills it by combining the attached
-    # videos (left / center ``output_path`` / right); future
-    # editing options may render into this same field instead. The source clips
-    # stay separate on disk — only this derived video is linked here, and a new
-    # render replaces the old one (the stale file is deleted unless another
-    # segment still references it).
-    render_video_path: str | None = None
     trim_in: float | None = None
     trim_out: float | None = None
     speed_factor: float | None = None
     status: Literal["empty", "queued", "rendering", "done", "error"] = "empty"
+    # This segment's video clip — generated from frames or uploaded directly; a
+    # content-addressed path in clips/. Every track's segments carry one.
     output_path: str | None = None
-    # Earlier renders of this segment, newest first (content-addressed clip
+    # Earlier takes of this segment, newest first (content-addressed clip
     # paths). A re-render pushes the previous take here instead of overwriting
     # its file, so old takes stay playable and reusable.
     history: list[str] = []
@@ -79,21 +63,27 @@ class Segment(BaseModel):
         return self.duration_frames / self.fps if self.fps else 0.0
 
 
-class RenderPlan(BaseModel):
-    """The whole timeline: an ordered list of segments laid end to end from
-    t=0. Start/end times are derived from the durations (see ``span_of``).
+class Track(BaseModel):
+    """One row of the timeline: an ordered list of segments laid end to end from
+    t=0 *within this track* (a segment's start is the sum of the durations before
+    it here — see ``span_of``).
 
-    Older timeline.json files may still carry ``keyframes``, ``total_duration``
-    and per-segment ``start_time``/``end_time``; pydantic ignores them."""
-    # Project-wide generation resolution ([width, height]) applied to every
-    # rendered clip; edit via the "Project" tab in the UI.
-    width: int = 768
-    height: int = 448
+    Tracks are positional, not named: index 0 is the main video, index 1 the
+    left/side video and index 2 the right/side video. Each track defines its own
+    segments independently — boundaries on one track need not line up with any
+    other."""
+
     segments: list[Segment] = []
+    # Only meaningful on the second track (index 1): when True, the right side
+    # shows a horizontally flipped copy of this track's video instead of an
+    # independent third track — so no third track is needed while mirroring.
+    # The compositing that consumes it is deferred; the flag is stored now so
+    # projects keep their choice when rendering is re-wired to tracks.
+    mirror_right: bool = False
 
     @property
     def duration(self) -> float:
-        """Total timeline length, in seconds (each segment at its own fps)."""
+        """This track's total length in seconds (each segment at its own fps)."""
         return round(sum(s.duration_seconds for s in self.segments), 1)
 
     def index_of(self, seg_id: str | None) -> int | None:
@@ -104,13 +94,73 @@ class RenderPlan(BaseModel):
         return self.segments[i] if i is not None else None
 
     def span_of(self, seg_id: str) -> tuple[float, float] | None:
-        """(start, end) in seconds of a segment, or None if it isn't in the plan."""
+        """(start, end) in seconds of a segment within this track, or None if it
+        isn't on this track."""
         t = 0.0
         for s in self.segments:
             end = round(t + s.duration_seconds, 3)
             if s.id == seg_id:
                 return t, end
             t = end
+        return None
+
+
+class RenderPlan(BaseModel):
+    """The whole project timeline: a list of tracks (see ``Track``), each an
+    ordered list of segments laid end to end from t=0 within that track. The
+    first track is the main video; optional second/third tracks hold side videos
+    and define their own segments independently.
+
+    Older timeline.json files stored a single flat ``segments`` list (and even
+    earlier, ``keyframes``/``total_duration`` plus per-segment start/end times);
+    the migration validator below wraps the legacy list into one main track and
+    pydantic ignores any other stale keys."""
+
+    # Project-wide generation resolution ([width, height]) applied to every
+    # rendered clip; edit via the "Project" tab in the UI.
+    width: int = 768
+    height: int = 448
+    tracks: list[Track] = Field(default_factory=lambda: [Track()])
+
+    @model_validator(mode='before')
+    @classmethod
+    def _migrate_legacy_segments(cls, data):
+        """Wrap a legacy single-``segments`` timeline.json into one main track so
+        both file formats load into ``tracks``. Per-segment side-video fields from
+        that era (left/right video paths, mirror flag) are simply dropped — no
+        project files use them yet."""
+        if isinstance(data, dict) and 'tracks' not in data:
+            segments = data.get('segments')
+            if isinstance(segments, list):
+                data['tracks'] = [{'segments': segments}]
+        return data
+
+    @property
+    def duration(self) -> float:
+        """Total timeline length in seconds — the longest track. Tracks run
+        independently, so the project lasts until its last-finishing track does."""
+        return max((t.duration for t in self.tracks), default=0.0)
+
+    def find(self, seg_id: str | None) -> Segment | None:
+        """The segment with this id anywhere across all tracks (segment ids are
+        unique project-wide), or None when there is no such segment."""
+        if not seg_id:
+            return None
+        for track in self.tracks:
+            seg = track.get(seg_id)
+            if seg is not None:
+                return seg
+        return None
+
+    def track_index_of(self, seg_id: str | None) -> int | None:
+        """Index of the track holding ``seg_id``, or None when there is no such
+        segment. Lets id-based edits find their own track without the caller
+        having to pass it (and go stale)."""
+        if not seg_id:
+            return None
+        for i, track in enumerate(self.tracks):
+            if track.index_of(seg_id) is not None:
+                return i
         return None
 
 

@@ -1,35 +1,49 @@
 from nicegui.element import Element
 
 
+def timeline_height(visible_tracks: int) -> int:
+    """Canvas height (px) the widget needs for N visible track rows.
+
+    Mirrors the geometry constants in timeline.js (SEG_TOP + rows of SEG_H with
+    ROW_GAP between them + bottom margin) so the app can size its container to
+    fit exactly — the canvas is taller than a 1-track layout once more tracks
+    are shown."""
+    n = max(1, visible_tracks)
+    return 56 + n * 64 + (n - 1) * 12 + 40
+
+
 class Timeline(Element, component='timeline.js'):
-    def __init__(self, *, segments=None, segment_status=None, segment_prompts=None,
+    def __init__(self, *, tracks=None, segment_status=None, segment_prompts=None,
                  on_select=None, on_resize=None, on_reorder=None):
         super().__init__()
-        self._props['segments'] = segments or []               # [{id, duration}]
+        # One row per track: {segments: [{id, duration}], hidden}. Hidden rows
+        # (e.g. the right track while mirroring) stay in the list so the track
+        # indices carried by events keep pointing at the right plan track.
+        self._props['tracks'] = tracks if tracks is not None else [{'segments': []}]
         self._props['segmentStatus'] = segment_status or {}    # segId -> status
         self._props['segmentPrompts'] = segment_prompts or {}  # segId -> has prompt
-        self._props['selected'] = None                         # segId | None
+        self._props['selected'] = None                         # {'track': int, 'id': str|None} | None
         if on_select:
-            self.on('select', on_select)    # e.args = {'id': str | None}
+            self.on('select', on_select)    # e.args = {'track': int, 'id': str | None}
         if on_resize:
-            self.on('resize', on_resize)    # e.args = {'id': str, 'duration': float}
+            self.on('resize', on_resize)    # e.args = {'track': int, 'id': str, 'duration': float}
         if on_reorder:
-            self.on('reorder', on_reorder)  # e.args = {'from': int, 'to': int}
+            self.on('reorder', on_reorder)  # e.args = {'track': int, 'from': int, 'to': int}
 
-    def load(self, segments, statuses, prompts):
+    def load(self, tracks, statuses, prompts):
         """Replace everything in one round trip."""
-        self._props['segments'] = segments
+        self._props['tracks'] = tracks
         self._props['segmentStatus'] = dict(statuses)
         self._props['segmentPrompts'] = dict(prompts)
         self.update()
 
-    def set_segments(self, segs):
-        self._props['segments'] = segs
+    def set_tracks(self, tracks):
+        self._props['tracks'] = tracks
         self.update()
 
-    def sync_segments(self, segs):
+    def sync_tracks(self, tracks):
         # Keep the prop in step with what the widget already has, without pushing it back.
-        self._props['segments'] = segs
+        self._props['tracks'] = tracks
 
     def set_segment_statuses(self, mapping):
         self._props['segmentStatus'] = dict(mapping)
@@ -43,6 +57,9 @@ class Timeline(Element, component='timeline.js'):
         self._props['segmentStatus'] = {**self._props['segmentStatus'], seg_id: status}
         self.update()
 
-    def select(self, seg_id):
-        self._props['selected'] = seg_id
+    def select(self, track_idx, seg_id=None):
+        """Highlight a segment (and its track), or just the track when ``seg_id``
+        is None. ``track_idx=None`` clears the highlight entirely."""
+        self._props['selected'] = (None if track_idx is None
+                                   else {'track': int(track_idx), 'id': seg_id})
         self.update()

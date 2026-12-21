@@ -86,11 +86,7 @@ class SegmentTab:
         on_prompt_change=None,
         on_frame_upload=None,
         on_clip_upload=None,
-        on_side_upload=None,
         on_remove_frame=None,
-        on_remove_side_video=None,
-        on_mirror_toggle=None,
-        on_render_composite=None,
         on_copy_prev_end=None,
         on_copy_start_to_end=None,
         on_generate=None,
@@ -101,11 +97,7 @@ class SegmentTab:
         self._on_prompt_change_cb = on_prompt_change
         self._on_frame_upload_cb = on_frame_upload
         self._on_clip_upload_cb = on_clip_upload
-        self._on_side_upload_cb = on_side_upload
         self._on_remove_frame_cb = on_remove_frame
-        self._on_remove_side_video_cb = on_remove_side_video
-        self._on_mirror_toggle_cb = on_mirror_toggle
-        self._on_render_composite_cb = on_render_composite
         self._on_copy_prev_end_cb = on_copy_prev_end
         self._on_copy_start_to_end_cb = on_copy_start_to_end
         self._on_generate_cb = on_generate
@@ -221,53 +213,16 @@ class SegmentTab:
 
                     # ---- Load tab: bring in an existing video -------------
                     with ui.tab_panel(load_tab):
-                        # Upload a video directly as this segment's center (main)
-                        # clip — the alternative to generating one from frames on
-                        # the other tab. The uploader also accepts clips dragged
-                        # in from the Media tab, which reuse an already-stored file.
-                        with self._build_media_drop_zone('center'):
+                        # Upload a video directly as this segment's clip — the
+                        # alternative to generating one from frames on the other
+                        # tab. The uploader also accepts clips dragged in from
+                        # the Media tab, which reuse an already-stored file.
+                        with self._build_media_drop_zone():
                             self.clip_upload = ui.upload(
-                                label='Center video',
+                                label='Video clip',
                                 auto_upload=True,
                                 on_upload=self._on_clip_upload,
                             ).props('dense accept=.mp4,.mov,.m4v,.webm,.mkv,.avi').classes('w-full')
-
-                        # Landscape projects only: optional left/right videos to
-                        # attach alongside the center one (a left/center/right
-                        # trio). Hidden for portrait projects via set_landscape().
-                        with ui.row().classes('w-full gap-3 items-start') as self.side_row:
-                            self._side_slots = {
-                                which: self._build_side_slot(which)
-                                for which in ('left', 'right')
-                            }
-                        self.side_row.visible = False
-
-                        # Mirror option: render the right slot as a horizontally
-                        # flipped copy of the left video instead of an
-                        # independently uploaded one. Landscape-only, like the
-                        # slots; the hint explains when there's nothing to mirror.
-                        with ui.row().classes('items-center w-full gap-2') as self.mirror_row:
-                            self.mirror_switch = ui.switch(
-                                'Mirror right video',
-                                value=False,
-                                on_change=self._on_mirror_toggle,
-                            ).props('dense')
-                            self.mirror_hint = ui.label('').classes(
-                                'text-caption text-grey'
-                            )
-                        self.mirror_row.visible = False
-
-                        # The trio is composited into a single preview clip
-                        # automatically whenever its videos change; this row
-                        # shows that render's state and offers a manual re-render
-                        # (e.g. after a failure). Landscape-only, like the slots.
-                        with ui.row().classes('items-center w-full gap-2') as self.composite_row:
-                            self.composite_label = ui.label('').classes('text-caption text-grey')
-                            self.composite_button = ui.button(
-                                'Render trio preview', icon='auto_awesome',
-                                on_click=self._on_render_composite,
-                            ).props('dense outline size=sm')
-                        self.composite_row.visible = False
 
                     # ---- Edit tab: rendering / editing info ---------------
                     with ui.tab_panel(edit_tab):
@@ -301,38 +256,9 @@ class SegmentTab:
         # the Load tab's panels mount.
         ui.run_javascript(_INSTALL_MEDIA_DROP_JS)
 
-    def _build_side_slot(self, which: str) -> dict:
-        """Build one optional side-video slot for the Load tab (landscape
-        projects only): a preview of the attached clip with a corner delete
-        button, plus its uploader. Returns the elements ``set_segment`` updates;
-        stored on ``self._side_slots`` keyed by 'left' / 'right'."""
-        label = f'{which.capitalize()} video'
-        with ui.column().classes('flex-1 items-center gap-1 min-w-0'):
-            # Relative wrapper so the delete button can sit on the thumbnail;
-            # hidden entirely while no side video is attached.
-            with ui.element('div').style(
-                'position: relative; width: 100%; min-height: 90px'
-            ) as wrapper:
-                thumb = ui.html('').style('width: 100%')
-                delete = ui.button(
-                    icon='close',
-                    on_click=lambda w=which: self._emit_remove_side_video(w),
-                ).props('flat dense round color=white size=sm').style(
-                    'position: absolute; top: 4px; right: 4px;'
-                )
-            # Same Media-tab drop target as the center uploader: dropping a clip
-            # here attaches it as this segment's side video.
-            with self._build_media_drop_zone(which):
-                upload = ui.upload(
-                    label=label,
-                    auto_upload=True,
-                    on_upload=lambda e: self._on_side_upload(which, e),
-                ).props('dense accept=.mp4,.mov,.m4v,.webm,.mkv,.avi').classes('w-full')
-        return {'wrapper': wrapper, 'thumb': thumb, 'delete': delete, 'upload': upload}
-
-    def _build_media_drop_zone(self, which: str):
-        """Wrap one of the Load tab's uploaders in a drop target for clips
-        dragged from the Media tab. ``which`` is 'center' / 'left' / 'right'.
+    def _build_media_drop_zone(self):
+        """Wrap the Load tab's uploader in a drop target for clips dragged from
+        the Media tab.
 
         The wrapper carries the ``media-drop-zone`` class that the document-
         level capture listeners (see :data:`_INSTALL_MEDIA_DROP_JS`) use to find
@@ -340,7 +266,7 @@ class SegmentTab:
         app.py assign the dropped clip to the segment. OS file drops are
         unaffected: Quasar's own uploader handling takes care of those."""
         zone = ui.element('div').classes('w-full media-drop-zone')
-        zone.on('drop', lambda: self._on_media_drop(which))
+        zone.on('drop', lambda: self._on_media_drop())
         return zone
 
     def _step_duration(self, direction: int) -> None:
@@ -379,17 +305,10 @@ class SegmentTab:
             if hasattr(result, '__await__'):
                 await result
 
-    async def _on_side_upload(self, which: str, e) -> None:
-        if self._on_side_upload_cb is not None:
-            result = self._on_side_upload_cb(which, e)
-            # app.py's handler awaits file I/O; run it.
-            if hasattr(result, '__await__'):
-                await result
-
-    async def _on_media_drop(self, which: str) -> None:
-        """A clip dragged from the Media tab was dropped on a Load-tab uploader."""
+    async def _on_media_drop(self) -> None:
+        """A clip dragged from the Media tab was dropped on the Load-tab uploader."""
         if self._on_media_drop_cb is not None:
-            result = self._on_media_drop_cb(which)
+            result = self._on_media_drop_cb()
             # app.py's handler reads the drop payload back from the client; run it.
             if hasattr(result, '__await__'):
                 await result
@@ -397,33 +316,6 @@ class SegmentTab:
     def _emit_remove_frame(self, which: str) -> None:
         if self._on_remove_frame_cb is not None:
             self._on_remove_frame_cb(which)
-
-    async def _emit_remove_side_video(self, which: str) -> None:
-        if self._on_remove_side_video_cb is not None:
-            result = self._on_remove_side_video_cb(which)
-            # app.py's handler re-composites the trio (file I/O); run it.
-            if hasattr(result, '__await__'):
-                await result
-
-    async def _on_mirror_toggle(self, e) -> None:
-        if self._on_mirror_toggle_cb is not None:
-            result = self._on_mirror_toggle_cb(e.value)
-            # app.py's handler re-composites the trio (file I/O); run it.
-            if hasattr(result, '__await__'):
-                await result
-
-    async def _on_render_composite(self) -> None:
-        """Manual trio re-render; keep the button disabled while it runs."""
-        if self._on_render_composite_cb is None:
-            return
-        self.composite_button.disable()
-        try:
-            result = self._on_render_composite_cb()
-            # app.py's handler awaits ffmpeg; run it.
-            if hasattr(result, '__await__'):
-                await result
-        finally:
-            self.composite_button.enable()
 
     def _on_copy_prev_end(self) -> None:
         if self._on_copy_prev_end_cb is not None:
@@ -461,9 +353,7 @@ class SegmentTab:
         Expected keys (all optional): ``prompt``,
         ``start_image_url``, ``end_image_url``, ``status_text``,
         ``generate_busy``, ``history_options`` ({path: label}),
-        ``show_start_copy``, ``show_end_copy``, ``duration``,
-        ``left_video_url``, ``right_video_url``, ``mirror_right``,
-        ``composite_rendered``.
+        ``show_start_copy``, ``show_end_copy``, ``duration``.
         """
         self.panel.visible = True
 
@@ -485,49 +375,6 @@ class SegmentTab:
         self.start_copy.visible = bool(view.get('show_start_copy'))
         self.end_copy.visible = bool(view.get('show_end_copy'))
 
-        # Optional left/right videos (landscape projects): show a thumbnail of
-        # whatever is attached; the slot's delete button appears with it. With
-        # mirroring on, the right slot instead previews the left video flipped —
-        # no independent upload/delete for it while that's the case.
-        mirror = bool(view.get('mirror_right')) and bool(view.get('left_video_url'))
-        self.mirror_switch.value = bool(view.get('mirror_right'))
-        if view.get('left_video_url'):
-            self.mirror_hint.text = (
-                'Right slot shows a flipped copy of the left video.'
-                if mirror else 'Mirrors the left video into the right slot.'
-            )
-        else:
-            self.mirror_hint.text = 'Attach a left video to mirror it.'
-        for which in ('left', 'right'):
-            slot = self._side_slots[which]
-            url = view.get(f'{which}_video_url')
-            if which == 'right' and mirror:
-                # Mirrored preview of the left clip, flipped via CSS.
-                url = view.get('left_video_url')
-            if url:
-                flip = ';transform:scaleX(-1)' if (which == 'right' and mirror) else ''
-                # preload="metadata" makes the browser fetch just enough to paint
-                # the first frame as a thumbnail — no full clip download.
-                slot['thumb'].content = (
-                    f'<video src="{url}" preload="metadata" muted playsinline '
-                    f'style="width:100%;height:90px;object-fit:cover;'
-                    f'border-radius:4px;background:#111{flip}"></video>'
-                )
-            else:
-                slot['thumb'].content = ''
-            # While mirroring, the right slot has no file of its own to delete
-            # or replace — hide both controls.
-            hidden_by_mirror = which == 'right' and mirror
-            slot['wrapper'].visible = bool(url) and not hidden_by_mirror
-            slot['delete'].visible = bool(url) and not hidden_by_mirror
-            slot['upload'].visible = not hidden_by_mirror
-
-        # Trio preview state (Load tab): the composited left/center/right clip.
-        self.composite_label.text = (
-            'Trio preview: rendered' if view.get('composite_rendered')
-            else 'Trio preview: none yet'
-        )
-
         history_opts = view.get('history_options') or {}
         self.history_select.options = history_opts
         self.history_select.value = None
@@ -535,15 +382,6 @@ class SegmentTab:
 
         self.set_status_text(view.get('status_text', 'Status: empty'))
         self.update_generate_button(bool(view.get('generate_busy')))
-
-    def set_landscape(self, landscape: bool) -> None:
-        """Show/hide the optional left/right video slots, the mirror toggle and
-        the trio-preview row on the Load tab. They only make sense for landscape
-        projects (a left/center/right trio); portrait projects keep just the
-        center upload."""
-        self.side_row.visible = bool(landscape)
-        self.mirror_row.visible = bool(landscape)
-        self.composite_row.visible = bool(landscape)
 
     def set_status_text(self, text: str) -> None:
         self.status_label.text = text
@@ -561,8 +399,6 @@ class SegmentTab:
             'start': self.start_upload,
             'end': self.end_upload,
             'clip': self.clip_upload,
-            'left': self._side_slots['left']['upload'],
-            'right': self._side_slots['right']['upload'],
         }
         uploads[which].reset()
 

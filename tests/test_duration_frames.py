@@ -54,9 +54,10 @@ def test_plan_total_and_span_are_in_seconds() -> None:
     a = add_segment(plan)          # 5s default
     b = add_segment(plan)          # another 5s default
     assert a is not None and b is not None
+    track = plan.tracks[0]
     # Aggregate length is reported in seconds even though storage is frames.
-    assert plan.duration == round(sum(s.duration_seconds for s in plan.segments), 1)
-    span = plan.span_of(a.id)
+    assert plan.duration == round(sum(s.duration_seconds for s in track.segments), 1)
+    span = track.span_of(a.id)
     assert span is not None
     assert abs(span[0]) < 1e-9                       # first segment starts at t=0
     assert abs((span[1] - span[0]) - a.duration_seconds) < 1e-9

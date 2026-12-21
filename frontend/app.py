@@ -1,13 +1,16 @@
 """
 NiceGUI page for the keyframe app.
 
-The plan is just an ordered list of segments laid end to end; a segment's start
-time is the sum of the durations before it (see backend/models.py). All plan
-edits live in backend/plan_ops.py — this module wires the UI to them.
+The plan is a list of tracks (backend/models.py); each track is an ordered list
+of segments laid end to end from t=0 *within that row*. All plan edits live in
+backend/plan_ops.py — this module wires the UI to them. Selection is a pair:
+the selected track plus, optionally, a segment on it; Insert/Duplicate/Delete
+act on that selection.
 
 The timeline is a native NiceGUI element (frontend/timeline.py + timeline.js).
-Python owns the state: the widget receives segments, statuses, prompts and the
-selection as props, and reports back with `select`, `resize` and `reorder`.
+Python owns the state: the widget receives tracks, statuses, prompts and the
+selection as props, and reports back with `select`, `resize` and `reorder` —
+each carrying the track index it happened on.
 
 Page layout (three sections):
   - top-left   : the selected segment / project editor
@@ -23,7 +26,7 @@ from pathlib import Path
 
 from nicegui import run, ui
 
-from backend.models import RenderPlan, Segment
+from backend.models import MAX_TRACKS, RenderPlan, Segment, Track
 from backend.plan_ops import (
     DEFAULT_DURATION,
     add_segment,
@@ -34,7 +37,7 @@ from backend.plan_ops import (
     resize_segment,
 )
 from backend.queue import render_queue
-from backend.render import composite_sources, concat_segments, render_composite
+from backend.render import concat_segments
 from backend.storage import (
     active_folder,
     load_plan,
@@ -48,7 +51,7 @@ from frontend.preview_tab import PreviewTab
 from frontend.project_tab import ProjectTab
 from frontend.render_queue_tab import RenderQueueTab
 from frontend.segment_tab import SegmentTab
-from frontend.timeline import Timeline
+from frontend.timeline import Timeline, timeline_height
 
 # Single source of truth for the local server port — launch.py imports this
 # for ui.run.
@@ -68,6 +71,43 @@ RESOLUTIONS = {
 DEFAULT_RESOLUTION_LABEL = 'Landscape · 768 × 448'
 RES_BY_SIZE = {(w, h): label for label, (w, h) in RESOLUTIONS.items()}
 
+# Track-count choices offered in the Project tab dropdown, as {count: label}.
+# The labels name the rows by position (see backend/models.py Track).
+TRACK_OPTIONS = {
+    1: 'Main only',
+    2: 'Main + Left',
+    3: 'Main + Left + Right',
+}
+
+
+def set_track_count(plan: RenderPlan, count: int) -> str | None:
+    """Grow or shrink the plan to ``count`` tracks (clamped to 1..MAX_TRACKS).
+
+    Growing appends empty tracks; shrinking drops trailing tracks only when they
+    are *empty* — segments would otherwise vanish silently. Returns an error
+    message when a non-empty track would be dropped, else None on success."""
+    count = max(1, min(MAX_TRACKS, int(count)))
+    if count < len(plan.tracks):
+        doomed = [
+            i + count + 1  # 1-based position, for the message
+            for i, t in enumerate(plan.tracks[count:])
+            if t.segments
+        ]
+        if doomed:
+            labels = ', '.join(f'track {n}' for n in doomed)
+            return (f'Can’t reduce to {count} tracks — {labels} still '
+                    f'{"has" if len(doomed) == 1 else "have"} segments. '
+                    'Delete them first.')
+        del plan.tracks[count:]
+    while len(plan.tracks) < count:
+        plan.tracks.append(Track())
+    return None
+
+
+def mirror_flag(plan: RenderPlan) -> bool:
+    """The stored mirror-right flag (a property of the second track)."""
+    return bool(plan.tracks[1].mirror_right) if len(plan.tracks) > 1 else False
+
 
 # ---------------------------------------------------------------------------
 # Plan <-> widget conversion (pure functions)
@@ -83,20 +123,44 @@ def _image_url(name: str | None) -> str | None:
     return f'{LEGACY_IMAGE_PREFIX}{name}' if name else None
 
 
-def _clip_url(path: str | None) -> str | None:
-    """URL for a stored clip (content-addressed filename or full path)."""
-    if not path:
-        return None
-    return f'/api/projects/clips/{Path(path).name}'
+def all_segments(plan: RenderPlan) -> list[Segment]:
+    """Every segment across all tracks (main track first)."""
+    return [s for t in plan.tracks for s in t.segments]
 
 
-def segments_payload(plan: RenderPlan) -> list[dict]:
-    """RenderPlan -> the timeline widget's segment format.
+def track_hidden(track_idx: int, plan: RenderPlan) -> bool:
+    """The right track (index 2) is redundant while the left track mirrors it —
+    keep it in the payload (so event indices stay aligned with plan tracks) but
+    hide its row."""
+    return track_idx == 2 and len(plan.tracks) > 1 and plan.tracks[1].mirror_right
 
-    Durations are sent as *seconds* (converted from each segment's stored frame
-    count at its own fps): the canvas lays blocks out in pixels-per-second, so
-    it needs seconds to get block widths right."""
-    return [{'id': s.id, 'duration': s.duration_seconds} for s in plan.segments]
+
+def visible_track_indices(plan: RenderPlan) -> list[int]:
+    """Plan track indices whose rows are shown on the timeline, in display order."""
+    return [i for i in range(len(plan.tracks)) if not track_hidden(i, plan)]
+
+
+def tracks_payload(plan: RenderPlan) -> list[dict]:
+    """RenderPlan -> the timeline widget's track format: one entry per track,
+    each ``{segments: [{id, duration}], hidden}``. Durations are sent as
+    *seconds* (converted from each segment's stored frame count at its own fps):
+    the canvas lays blocks out in pixels-per-second, so it needs seconds to get
+    block widths right."""
+    return [
+        {
+            'hidden': track_hidden(i, plan),
+            'segments': [{'id': s.id, 'duration': s.duration_seconds} for s in t.segments],
+        }
+        for i, t in enumerate(plan.tracks)
+    ]
+
+
+def statuses_payload(plan: RenderPlan) -> dict[str, str]:
+    return {s.id: s.status for s in all_segments(plan)}
+
+
+def prompts_payload(plan: RenderPlan) -> dict[str, bool]:
+    return {s.id: bool(s.prompt) for s in all_segments(plan)}
 
 
 def selection_target(ordered_ids: list[str], current_id: str | None, direction: int) -> str | None:
@@ -125,6 +189,28 @@ def selection_target(ordered_ids: list[str], current_id: str | None, direction: 
     return ordered_ids[j]
 
 
+def track_target(visible_indices: list[int], current_track: int | None, direction: int) -> int | None:
+    """Which plan track an up/down arrow press should select.
+
+    ``visible_indices`` lists the shown tracks' *plan* indices in display order
+    (hidden rows are skipped); ``current_track`` is the selected track or None;
+    ``direction`` is +1 for down / next and -1 for up / previous. Returns a plan
+    track index, or None when there is nowhere to go — no visible tracks, or
+    already at that boundary (so the selection stays put).
+
+    With nothing selected yet, down jumps to the first visible track and up to
+    the last, mirroring ``selection_target``'s from-anywhere behaviour."""
+    if not visible_indices:
+        return None
+    if current_track is None or current_track not in visible_indices:
+        return visible_indices[0] if direction > 0 else visible_indices[-1]
+    i = visible_indices.index(current_track)
+    j = i + direction
+    if not (0 <= j < len(visible_indices)):
+        return None
+    return visible_indices[j]
+
+
 def build_page() -> None:
     @ui.page('/')
     def index():
@@ -151,10 +237,12 @@ def build_page() -> None:
             """
         )
 
-        # Per-page working state: just the selection and the previewed clip.
-        # The segments themselves live in the plan (storage.load_plan()).
+        # Per-page working state: just the selection (track + optional segment)
+        # and the previewed clip. The segments themselves live in the plan
+        # (storage.load_plan()).
         state = {
-            'sel_id': None,     # selected segment id, or None
+            'sel_track': None,  # selected track index, or None
+            'sel_id': None,     # selected segment id on that track, or None
             'video_src': None,
         }
 
@@ -206,23 +294,22 @@ def build_page() -> None:
                                 on_duration_change=lambda value: on_seg_duration_change(value),
                                 on_frame_upload=lambda which, e: handle_frame_upload(which, e),
                                 on_clip_upload=lambda e: handle_clip_upload(e),
-                                on_side_upload=lambda which, e: handle_side_upload(which, e),
                                 on_remove_frame=lambda which: remove_frame(which),
-                                on_remove_side_video=lambda which: remove_side_video(which),
-                                on_mirror_toggle=lambda value: handle_mirror_toggle(value),
-                                on_render_composite=lambda: render_trio_preview(),
                                 on_copy_prev_end=lambda: copy_prev_end_frame(),
                                 on_copy_start_to_end=lambda: copy_start_to_end_frame(),
                                 on_generate=lambda: generate_selected_segment(),
                                 on_history_select=lambda path: on_history_select(path),
-                                on_media_drop=lambda which: handle_media_drop(which),
+                                on_media_drop=lambda: handle_media_drop(),
                             )
 
                         with ui.tab_panel(project_tab):
                             project_widget = ProjectTab(
                                 options=list(RESOLUTIONS),
                                 default_value=DEFAULT_RESOLUTION_LABEL,
+                                track_options=dict(TRACK_OPTIONS),
                                 on_resolution_change=lambda value: on_resolution_change(value),
+                                on_track_count_change=lambda count: on_track_count_change(count),
+                                on_mirror_toggle=lambda value: handle_mirror_toggle(value),
                             )
 
                 # top-right: tabbed panel — Preview / Render Queue / Media.
@@ -267,11 +354,22 @@ def build_page() -> None:
                 total_label = ui.label('Total 0.0s').classes('text-caption text-grey')
 
             # ---- bottom: the timeline widget -----------------------------
+            # Height fits however many track rows are visible (see
+            # timeline.timeline_height); starts at one row and push_timeline
+            # re-applies this style with the right height as tracks change.
             with ui.column().classes('w-full').style(
-                'height: 200px; flex-shrink: 0; overflow: hidden; '
+                f'height: {timeline_height(1)}px; flex-shrink: 0; overflow: hidden; '
                 'border-top: 1px solid #34343c; background:#1a1a1e'
-            ):
+            ) as timeline_box:
                 timeline = Timeline().style('width: 100%; height: 100%; min-width: 0;')
+
+        def set_timeline_box_height(plan: RenderPlan) -> None:
+            """Size the timeline container to fit its visible track rows exactly."""
+            n = max(1, len(visible_track_indices(plan)))
+            timeline_box.style(
+                f'height: {timeline_height(n)}px; flex-shrink: 0; overflow: hidden; '
+                'border-top: 1px solid #34343c; background:#1a1a1e'
+            )
 
         # ------------------------------------------------------------------
         # State helpers
@@ -279,24 +377,31 @@ def build_page() -> None:
         def find_segment(seg_id: str | None) -> Segment | None:
             if not is_open() or not seg_id:
                 return None
-            return load_plan().get(seg_id)
+            return load_plan().find(seg_id)
 
         def current_segment() -> Segment | None:
             return find_segment(state['sel_id'])
 
         def neighbor(seg: Segment, offset: int) -> Segment | None:
-            """The segment ``offset`` slots away from ``seg`` (-1 previous, +1 next)."""
+            """The segment ``offset`` slots away from ``seg`` *on its own track*
+            (-1 previous, +1 next)."""
             if not is_open():
                 return None
             plan = load_plan()
-            i = plan.index_of(seg.id)
-            if i is None:
+            t_idx = plan.track_index_of(seg.id)
+            if t_idx is None:
                 return None
+            track = plan.tracks[t_idx]
+            i = track.index_of(seg.id)
             j = i + offset
-            return plan.segments[j] if 0 <= j < len(plan.segments) else None
+            return track.segments[j] if 0 <= j < len(track.segments) else None
 
         def range_text_for(seg: Segment) -> str:
-            span = load_plan().span_of(seg.id)
+            plan = load_plan()
+            t_idx = plan.track_index_of(seg.id)
+            if t_idx is None:
+                return ''
+            span = plan.tracks[t_idx].span_of(seg.id)
             if span is None:
                 return ''
             return f'{span[0]:.1f}s → {span[1]:.1f}s · {seg.duration_seconds:.1f}s'
@@ -304,18 +409,22 @@ def build_page() -> None:
         def push_timeline(plan: RenderPlan) -> None:
             """Python-initiated change: send the whole layout to the widget."""
             timeline.load(
-                segments=segments_payload(plan),
-                statuses={s.id: s.status for s in plan.segments},
-                prompts={s.id: bool(s.prompt) for s in plan.segments},
+                tracks_payload(plan),
+                statuses=statuses_payload(plan),
+                prompts=prompts_payload(plan),
             )
+            set_timeline_box_height(plan)
             total_label.text = f'Total {plan.duration:.1f}s'
 
         # ------------------------------------------------------------------
         # Selection -> sidebar
         # ------------------------------------------------------------------
-        def select(seg_id: str | None) -> None:
-            state['sel_id'] = seg_id
-            timeline.select(seg_id)
+        def select(track_idx: int | None, seg_id: str | None = None) -> None:
+            """Select a track (and optionally a segment on it). ``track_idx=None``
+            clears the selection entirely."""
+            state['sel_track'] = track_idx
+            state['sel_id'] = seg_id if track_idx is not None else None
+            timeline.select(track_idx, seg_id)
             show_selection()
 
         def show_selection() -> None:
@@ -323,10 +432,11 @@ def build_page() -> None:
 
             if seg is None:
                 # Nothing (valid) selected — hide the Segment tab, fall back to
-                # the Project tab, and show the hint.
+                # the Project tab, and show the hint. A stale segment id clears
+                # the whole selection; a track-only selection keeps its highlight.
                 if state['sel_id'] is not None:
-                    state['sel_id'] = None
-                    timeline.select(None)
+                    select(None)
+                    return  # select() re-enters this branch with sel_id=None
                 segment_tab.visible = False
                 left_tabs.set_value(project_tab)
                 segment_widget.hide()
@@ -360,33 +470,14 @@ def build_page() -> None:
                 # own start frame for end).
                 'show_start_copy': bool(prev_seg and prev_seg.end_image_path),
                 'show_end_copy': bool(seg.start_image_path),
-                # Optional left/right videos attached on the Load tab, plus the
-                # state of their composited trio preview.
-                'left_video_url': _clip_url(seg.left_video_path),
-                'right_video_url': _clip_url(seg.right_video_path),
-                'mirror_right': seg.mirror_right_video,
-                'composite_rendered': bool(seg.render_video_path),
             })
-            # The side-video slots are landscape-only; reflect the project's
-            # current orientation (Project tab resolution).
-            plan = load_plan()
-            segment_widget.set_landscape(plan.width > plan.height)
             timeline.set_segment_status(seg.id, seg.status)
 
-            # The composited trio preview (when present) is the segment's video;
-            # otherwise fall back to its rendered/uploaded center clip. Clips are
+            # The segment's rendered/uploaded clip is its video. Clips are
             # content-addressed (<sha256>.mp4); fall back to the legacy
-            # segment-id name for takes rendered before that scheme. Derived
-            # renders live in renders/ — serve from whichever folder the link
-            # actually points at, so composites stored under clips/ before the
-            # renders/ split keep playing.
-            if seg.render_video_path:
-                rp = Path(seg.render_video_path)
-                src = f'/api/projects/{rp.parent.name}/{rp.name}'
-            elif seg.status == 'done':
-                clip_name = (
-                    Path(seg.output_path).name if seg.output_path else f'{seg.id}.mp4'
-                )
+            # segment-id name for takes rendered before that scheme.
+            if seg.status == 'done' and seg.output_path:
+                clip_name = Path(seg.output_path).name or f'{seg.id}.mp4'
                 src = f'/api/projects/clips/{clip_name}'
             else:
                 src = None
@@ -417,9 +508,11 @@ def build_page() -> None:
             items = []
             plan = load_plan() if is_open() else None
             for seg_id in render_queue.pending():
-                seg = plan.get(seg_id) if plan else None
+                seg = plan.find(seg_id) if plan else None
                 status = seg.status if seg else 'queued'
-                span = plan.span_of(seg_id) if plan else None
+                t_idx = plan.track_index_of(seg_id) if plan else None
+                span = (plan.tracks[t_idx].span_of(seg_id)
+                        if plan and t_idx is not None else None)
                 label = f'{seg_id}  ({span[0]:.1f}s – {span[1]:.1f}s)' if span else seg_id
                 items.append((label, status))
             queue_widget.set_items(items)
@@ -428,7 +521,7 @@ def build_page() -> None:
             """How many distinct segments reference each image / clip file."""
             images: dict[str, int] = {}
             clips: dict[str, int] = {}
-            for seg in plan.segments:
+            for seg in all_segments(plan):
                 img_names = {Path(p).name for p in (seg.start_image_path, seg.end_image_path) if p}
                 for name in img_names:
                     images[name] = images.get(name, 0) + 1
@@ -437,12 +530,6 @@ def build_page() -> None:
                     clip_names.add(Path(seg.output_path).name)
                 for take in seg.history or []:
                     clip_names.add(Path(take).name)
-                # Optional left/right videos count as uses too, so attached side
-                # clips never show up as unused orphans here. (Derived renders
-                # live in renders/, which this panel doesn't list.)
-                for used in (seg.left_video_path, seg.right_video_path):
-                    if used:
-                        clip_names.add(Path(used).name)
                 for name in clip_names:
                     clips[name] = clips.get(name, 0) + 1
             return images, clips
@@ -471,53 +558,87 @@ def build_page() -> None:
             media_widget.set_items(items)
 
         # ------------------------------------------------------------------
-        # Widget events
+        # Widget events — each carries the track index it happened on.
         # ------------------------------------------------------------------
         def on_select(e) -> None:
-            select(e.args['id'])
+            select(int(e.args['track']), e.args['id'])
 
         def on_resize(e) -> None:
-            """An edge drag settled: the segment got a new duration, later ones ripple."""
+            """An edge drag settled: the segment got a new duration, later ones
+            *on its track* ripple."""
             if not is_open():
                 return
             plan = load_plan()
             if not resize_segment(plan, e.args['id'], e.args['duration']):
                 return
             save_plan(plan)
-            timeline.sync_segments(segments_payload(plan))  # keep the prop in sync, no echo
+            timeline.sync_tracks(tracks_payload(plan))  # keep the prop in sync, no echo
+            set_timeline_box_height(plan)
             total_label.text = f'Total {plan.duration:.1f}s'
             show_selection()  # the selected segment's range may have shifted
 
         def on_reorder(e) -> None:
-            """A segment was drag-reordered (e.args = {from, to}, slot indices).
-            Ids are stable, so queued/rendering jobs are unaffected."""
+            """A segment was drag-reordered within its track (e.args carries the
+            plan track index and from/to slot indices). Ids are stable, so
+            queued/rendering jobs are unaffected."""
             if not is_open():
                 return
             plan = load_plan()
+            t_idx = int(e.args['track'])
             to_idx = int(e.args['to'])
-            if not move_segment(plan, int(e.args['from']), to_idx):
+            if not move_segment(plan, t_idx, int(e.args['from']), to_idx):
                 return
             save_plan(plan)
             push_timeline(plan)
-            select(plan.segments[to_idx].id)
+            select(t_idx, plan.tracks[t_idx].segments[to_idx].id)
 
         timeline.on('select', on_select)
         timeline.on('resize', on_resize)
         timeline.on('reorder', on_reorder)
 
         # ------------------------------------------------------------------
-        # Keyboard navigation — left/right arrows move the segment selection,
-        # regardless of which segment (or none) is currently selected.
+        # Keyboard navigation — left/right arrows move the segment selection
+        # within its track; up/down switch to the adjacent visible track. Both
+        # work from any starting state (a selected segment, a bare track, or none).
         # ------------------------------------------------------------------
+        def nav_track_idx(plan: RenderPlan) -> int | None:
+            """The track left/right arrows navigate: the selected one when it's
+            still valid and visible, else the main track."""
+            t_idx = state['sel_track']
+            if t_idx is not None and 0 <= t_idx < len(plan.tracks) and not track_hidden(t_idx, plan):
+                return t_idx
+            return 0
+
         def move_selection(direction: int) -> None:
-            """Arrow-key press: select the next (+1) / previous (-1) segment."""
+            """Left/right arrow press: previous (-1) / next (+1) segment on the
+            current track."""
             if not is_open():
                 return
             plan = load_plan()
-            target = selection_target([s.id for s in plan.segments], state['sel_id'], direction)
+            t_idx = nav_track_idx(plan)
+            ids = [s.id for s in plan.tracks[t_idx].segments]
+            target = selection_target(ids, state['sel_id'], direction)
             if target is None:
-                return  # empty timeline, stale selection, or already at a boundary
-            select(target)
+                return  # empty track, stale selection, or already at a boundary
+            select(t_idx, target)
+
+        def move_track(direction: int) -> None:
+            """Up/down arrow press: switch to the adjacent visible track, keeping
+            the same slot position when there's a segment selected."""
+            if not is_open():
+                return
+            plan = load_plan()
+            t_idx = track_target(visible_track_indices(plan), state['sel_track'], direction)
+            if t_idx is None:
+                return  # nowhere to go (single track, or already at a boundary)
+            seg = current_segment()
+            track = plan.tracks[t_idx]
+            if seg is not None and track.segments:
+                src_t_idx = plan.track_index_of(seg.id)
+                slot = plan.tracks[src_t_idx].index_of(seg.id)
+                select(t_idx, track.segments[min(slot, len(track.segments) - 1)].id)
+            else:
+                select(t_idx, None)
 
         def on_key(e) -> None:
             if not e.action.keydown:
@@ -526,6 +647,10 @@ def build_page() -> None:
                 move_selection(+1)
             elif e.key.arrow_left:
                 move_selection(-1)
+            elif e.key.arrow_down:
+                move_track(+1)
+            elif e.key.arrow_up:
+                move_track(-1)
 
         # Global listener bound to this client. The default ignore list keeps the
         # arrows from hijacking cursor movement while a form field is focused.
@@ -553,7 +678,7 @@ def build_page() -> None:
             seg.prompt = value or ''
             plan = load_plan()
             save_plan(plan)
-            timeline.set_segment_prompts({s.id: bool(s.prompt) for s in plan.segments})
+            timeline.set_segment_prompts(prompts_payload(plan))
 
         def on_history_select(path) -> None:
             """Preview an earlier take of the selected segment."""
@@ -576,9 +701,43 @@ def build_page() -> None:
                 return
             plan.width, plan.height = w, h
             save_plan(plan)
-            # The Load tab's left/right video slots are landscape-only; show or
-            # hide them to match the new orientation right away.
-            segment_widget.set_landscape(w > h)
+
+        def on_track_count_change(count) -> None:
+            """Grow/shrink the project's tracks (Project tab dropdown). Shrinking
+            below a non-empty track is refused and the control snaps back."""
+            if not is_open() or count is None:
+                return
+            plan = load_plan()
+            if int(count) == len(plan.tracks):
+                return
+            err = set_track_count(plan, int(count))
+            if err is not None:
+                ui.notify(err, type='warning')
+                # Snap the dropdown (and mirror row) back to what's stored.
+                project_widget.set_tracks(len(plan.tracks), mirror_flag(plan))
+                return
+            save_plan(plan)
+            push_timeline(plan)
+            # A removed track can't hold the selection any more.
+            if state['sel_track'] is not None and state['sel_track'] >= len(plan.tracks):
+                select(None)
+
+        def handle_mirror_toggle(value: bool) -> None:
+            """Turn mirror-right on/off (Project tab switch — a property of the
+            second track). With it on, the right row is hidden: its video would
+            just be a flipped copy of the left one."""
+            if not is_open():
+                return
+            plan = load_plan()
+            if len(plan.tracks) < 2 or mirror_flag(plan) == bool(value):
+                return
+            plan.tracks[1].mirror_right = bool(value)
+            save_plan(plan)
+            push_timeline(plan)
+            # The right row just appeared/disappeared — don't leave the selection
+            # pointing at a hidden track.
+            if state['sel_track'] is not None and track_hidden(state['sel_track'], plan):
+                select(None)
 
         async def handle_frame_upload(which: str, e) -> None:
             if not is_open():
@@ -629,20 +788,15 @@ def build_page() -> None:
             assign_clip(seg, str(stored))
             segment_widget.reset_upload('clip')
             save_plan(load_plan())
-            # Side videos turn the center clip into a trio — re-render the
-            # composite so it stays in sync with the new center take.
-            if seg.left_video_path or seg.right_video_path:
-                await recomposite_segment(seg, load_plan())
-                save_plan(load_plan())
             state['video_src'] = None  # force the preview to load the new clip
             show_selection()
             ui.notify("Uploaded as this segment's clip.", type='positive')
 
-        async def handle_media_drop(which: str) -> None:
-            """A clip dragged from the Media tab onto one of the Load tab's
-            uploaders. The file already lives in clips/, so this just points the
-            selected segment at it — no re-upload, and the previous take (for a
-            center drop) moves to history like any other assignment."""
+        async def handle_media_drop() -> None:
+            """A clip dragged from the Media tab onto the Load tab's uploader.
+            The file already lives in clips/, so this just points the selected
+            segment at it — no re-upload, and the previous take moves to history
+            like any other assignment."""
             if not is_open():
                 ui.notify('Open a project folder before adding clips.', type='warning')
                 return
@@ -671,146 +825,11 @@ def build_page() -> None:
             if seg.status in ('queued', 'rendering'):
                 ui.notify('Wait for this segment to finish rendering first.', type='warning')
                 return
-            if which == 'center':
-                assign_clip(seg, str(clip_path))
-                save_plan(load_plan())
-                # Side videos turn the center clip into a trio — re-render the
-                # composite so it stays in sync with the new center take.
-                if seg.left_video_path or seg.right_video_path:
-                    await recomposite_segment(seg, load_plan())
-                    save_plan(load_plan())
-                state['video_src'] = None  # force the preview to load the new clip
-                show_selection()
-                ui.notify("Reused as this segment's clip.", type='positive')
-            else:
-                if which == 'left':
-                    seg.left_video_path = str(clip_path)
-                else:
-                    seg.right_video_path = str(clip_path)
-                save_plan(load_plan())
-                # The trio preview is derived from the attached videos — re-render
-                # it so the segment plays as one composited clip.
-                await recomposite_segment(seg, load_plan())
-                save_plan(load_plan())
-                show_selection()
-                ui.notify(f"Attached as this segment's {which} video.", type='positive')
-
-        async def recomposite_segment(seg: Segment, plan: RenderPlan) -> bool:
-            """Re-render the segment's composited trio preview after its videos
-            changed (render.py does the ffmpeg work off the event loop). On
-            failure the previous composite stays linked and the error surfaces;
-            callers save the plan afterwards either way. Returns True when a
-            render was attempted without error."""
-            try:
-                await run.io_bound(render_composite, seg, plan)
-            except Exception as exc:  # noqa: BLE001 — surface ffmpeg/probe failures
-                ui.notify(f'Trio preview render failed: {exc}', type='negative')
-                return False
-            return True
-
-        async def handle_side_upload(which: str, e) -> None:
-            """Attach an optional left/right video to this segment (landscape
-            projects). Stored content-addressed in clips/ like rendered takes;
-            attached *alongside* the center clip, which it does not replace."""
-            if not is_open():
-                ui.notify('Open a project folder before adding videos.', type='warning')
-                return
-            seg = current_segment()
-            if seg is None:
-                ui.notify('Select a video segment first.', type='warning')
-                return
-            # A queued/in-flight render would replace the center clip mid-way
-            # through compositing the trio around it.
-            if seg.status in ('queued', 'rendering'):
-                ui.notify('Wait for this segment to finish rendering first.', type='warning')
-                return
-            suffix = Path(e.name).suffix.lower() or '.mp4'
-            with tempfile.NamedTemporaryFile(prefix='side-upload-', suffix=suffix) as tmp:
-                shutil.copyfileobj(e.content, tmp)
-                tmp.flush()  # save_clip reads the file from disk below
-                stored = await run.io_bound(save_clip, Path(tmp.name))
-            if which == 'left':
-                seg.left_video_path = str(stored)
-            else:
-                seg.right_video_path = str(stored)
-            segment_widget.reset_upload(which)
+            assign_clip(seg, str(clip_path))
             save_plan(load_plan())
-            # The trio preview is derived from the attached videos — re-render it
-            # so the segment plays as one composited clip.
-            await recomposite_segment(seg, load_plan())
-            save_plan(load_plan())
+            state['video_src'] = None  # force the preview to load the new clip
             show_selection()
-            ui.notify(f"Attached as this segment's {which} video.", type='positive')
-
-        async def remove_side_video(which: str) -> None:
-            """Detach this segment's left/right video. Only the reference is
-            cleared — the clip file stays on disk (it may be shared). The trio
-            preview is re-composited from what remains, or cleared when fewer
-            than two videos are left."""
-            seg = current_segment()
-            if seg is None:
-                return
-            # A queued/in-flight render would replace the center clip mid-way
-            # through re-compositing the trio around it.
-            if seg.status in ('queued', 'rendering'):
-                ui.notify('Wait for this segment to finish rendering first.', type='warning')
-                return
-            if which == 'left':
-                seg.left_video_path = None
-            else:
-                seg.right_video_path = None
-            segment_widget.reset_upload(which)
-            save_plan(load_plan())
-            await recomposite_segment(seg, load_plan())
-            save_plan(load_plan())
-            show_selection()
-
-        async def handle_mirror_toggle(value: bool) -> None:
-            """Turn the right slot's mirror mode on/off for this segment. The
-            uploaded right video (if any) stays on disk untouched — mirroring
-            just stops using it while it's on. Setting the switch from
-            ``show_selection`` re-fires this; no-op when unchanged."""
-            seg = current_segment()
-            if seg is None or seg.mirror_right_video == bool(value):
-                return
-            # A queued/in-flight render would replace the center clip mid-way
-            # through re-compositing the trio around it.
-            if seg.status in ('queued', 'rendering'):
-                ui.notify('Wait for this segment to finish rendering first.', type='warning')
-                show_selection()  # restore the switch to the stored state
-                return
-            seg.mirror_right_video = bool(value)
-            save_plan(load_plan())
-            await recomposite_segment(seg, load_plan())
-            save_plan(load_plan())
-            state['video_src'] = None  # force the preview to reload the composite
-            show_selection()
-
-        async def render_trio_preview() -> None:
-            """Manual re-render of the selected segment's composited trio
-            preview — the Load tab's "Render trio preview" button (e.g. after a
-            failed automatic render)."""
-            if not is_open():
-                ui.notify('Open a project folder before rendering.', type='warning')
-                return
-            seg = current_segment()
-            if seg is None:
-                ui.notify('Select a video segment first.', type='warning')
-                return
-            if seg.status in ('queued', 'rendering'):
-                ui.notify('Wait for this segment to finish rendering first.', type='warning')
-                return
-            # Effective sources (a mirrored right slot reuses the left video).
-            attached = composite_sources(seg)
-            if len(attached) < 2:
-                ui.notify('Attach at least two videos to render a trio preview.', type='warning')
-                return
-            ok = await recomposite_segment(seg, load_plan())
-            save_plan(load_plan())
-            state['video_src'] = None  # force the preview to reload the new composite
-            show_selection()
-            if ok:
-                ui.notify('Trio preview rendered.', type='positive')
+            ui.notify("Reused as this segment's clip.", type='positive')
 
         def remove_frame(which: str) -> None:
             """Clear this segment's start/end frame slot and its uploader. Only the
@@ -873,27 +892,32 @@ def build_page() -> None:
             ui.notify('Duplicated — the copy sits right after the original.', type='positive')
 
         def insert_segment() -> None:
-            """Insert a fresh segment before the selected one, or at the end of
-            the timeline when nothing is selected."""
+            """Insert a fresh segment on the *selected* track: before the selected
+            one when there is one, otherwise at that track's end. With no track
+            selected it goes to the main track."""
             if not is_open():
                 ui.notify('Open a project folder first.', type='warning')
                 return
-            seg = current_segment()
             plan = load_plan()
-            new_seg = add_segment(plan, seg.id if seg else None, DEFAULT_DURATION)
+            t_idx = state['sel_track']
+            if t_idx is None or not (0 <= t_idx < len(plan.tracks)):
+                t_idx = 0
+            seg = current_segment()
+            new_seg = add_segment(plan, t_idx, seg.id if seg else None, DEFAULT_DURATION)
             if new_seg is None:
                 ui.notify('That segment no longer exists on the timeline.', type='negative')
                 return
             save_plan(plan)
             push_timeline(plan)
-            select(new_seg.id)
+            select(t_idx, new_seg.id)
             if seg is not None:
                 ui.notify(f'Inserted a {DEFAULT_DURATION:.0f}s segment before the selected one.', type='positive')
             else:
-                ui.notify(f'Added a {DEFAULT_DURATION:.0f}s segment at the end.', type='positive')
+                ui.notify(f'Added a {DEFAULT_DURATION:.0f}s segment at the end of this track.', type='positive')
 
         def delete_selected_segment() -> None:
-            """Delete the selected segment; later segments move back to fill its time."""
+            """Delete the selected segment; later segments *on its track* move back
+            to fill its time."""
             seg = current_segment()
             if seg is None:
                 ui.notify('Select a video segment first.', type='warning')
@@ -903,18 +927,21 @@ def build_page() -> None:
                 ui.notify('Wait for this segment to finish rendering first.', type='warning')
                 return
             plan = load_plan()
+            t_idx = plan.track_index_of(seg.id)
             idx = remove_segment(plan, seg.id)
-            if idx is None:
+            if idx is None or t_idx is None:
                 ui.notify('That segment no longer exists on the timeline.', type='negative')
                 return
             save_plan(plan)
             state['video_src'] = None
             push_timeline(plan)
-            if plan.segments:
+            track = plan.tracks[t_idx]
+            if track.segments:
                 # Select whatever now occupies the deleted slot (or the new last one).
-                select(plan.segments[min(idx, len(plan.segments) - 1)].id)
+                select(t_idx, track.segments[min(idx, len(track.segments) - 1)].id)
             else:
-                select(None)
+                # Track emptied — keep it selected so Insert lands back on it.
+                select(t_idx, None)
             ui.notify('Deleted — later segments moved back to fill its time.', type='positive')
 
         # ------------------------------------------------------------------
@@ -930,7 +957,7 @@ def build_page() -> None:
                 return
 
             plan = load_plan()
-            seg = plan.get(seg_id)
+            seg = plan.find(seg_id)
             if seg is None:
                 ui.notify('That segment is not in the plan.', type='negative')
                 return
@@ -972,15 +999,13 @@ def build_page() -> None:
                 ui.notify('Open a project folder first.', type='warning')
                 return
             plan = load_plan()
-            if not plan.segments:
+            segments = all_segments(plan)
+            if not segments:
                 ui.notify('Nothing to concat — add a segment first.', type='warning')
                 return
-            # A segment counts as ready when it has a composited trio preview or
-            # a finished center clip; anything else would concat as a gap.
-            missing = [
-                s.id for s in plan.segments
-                if not s.render_video_path and s.status != 'done'
-            ]
+            # A segment counts as ready when it has a finished clip; anything
+            # else would concat as a gap.
+            missing = [s.id for s in segments if s.status != 'done']
             if missing:
                 ui.notify(f'Segments not yet rendered: {missing}', type='negative')
                 return
@@ -1014,6 +1039,7 @@ def build_page() -> None:
                 save_plan(plan)
                 res_label = DEFAULT_RESOLUTION_LABEL
             project_widget.set_resolution(res_label)
+            project_widget.set_tracks(len(plan.tracks), mirror_flag(plan))
             push_timeline(plan)
             select(None)
 

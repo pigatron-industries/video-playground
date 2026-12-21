@@ -30,7 +30,9 @@ def run_generate(segment_id: str) -> None:
     plan (the single source of truth for the session), since the NiceGUI
     sidebar may have edited the prompt/trim after this was queued."""
     plan = load_plan()
-    segment = next(s for s in plan.segments if s.id == segment_id)
+    segment = plan.find(segment_id)
+    if segment is None:
+        raise RuntimeError(f"No segment {segment_id} in the open project")
 
     segment.status = "rendering"
     save_plan(plan)

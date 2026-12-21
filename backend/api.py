@@ -75,8 +75,8 @@ def get_clip(filename: str) -> FileResponse:
 
 # ---------------------------------------------------------------------------
 # Derived renders — content-addressed (<sha256>.mp4) videos the app rendered
-# from project media (e.g. a segment's composited trio preview), kept in
-# renders/ so they never mix with the raw clips/ folder.
+# from project media, kept in renders/ so they never mix with the raw clips/
+# folder. (Nothing writes there yet; served for older projects' derived files.)
 # ---------------------------------------------------------------------------
 @router.get("/projects/renders/{filename}")
 def get_render(filename: str) -> FileResponse:
@@ -92,7 +92,7 @@ def get_render(filename: str) -> FileResponse:
 @router.post("/projects/segments/{segment_id}/render")
 def render_segment(segment_id: str) -> dict:
     plan = load_plan()
-    segment = next((s for s in plan.segments if s.id == segment_id), None)
+    segment = plan.find(segment_id)
     if not segment:
         raise HTTPException(404, f"No segment {segment_id} in the open project")
 
@@ -105,7 +105,7 @@ def render_segment(segment_id: str) -> dict:
 @router.get("/projects/segments/{segment_id}/status")
 def segment_status(segment_id: str) -> Segment:
     plan = load_plan()
-    segment = next((s for s in plan.segments if s.id == segment_id), None)
+    segment = plan.find(segment_id)
     if not segment:
         raise HTTPException(404, f"No segment {segment_id} in the open project")
     return segment
@@ -114,7 +114,7 @@ def segment_status(segment_id: str) -> Segment:
 @router.post("/projects/concat")
 def concat_project() -> dict:
     plan = load_plan()
-    missing = [s.id for s in plan.segments if s.status != "done"]
+    missing = [s.id for t in plan.tracks for s in t.segments if s.status != "done"]
     if missing:
         raise HTTPException(400, f"Segments not yet rendered: {missing}")
     final_path = concat_segments(plan)

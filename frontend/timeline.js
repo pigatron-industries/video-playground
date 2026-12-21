@@ -1,20 +1,28 @@
 // Timeline widget for NiceGUI (loaded via `Element, component='timeline.js'`).
 //
-// Python owns the state. Props in: segments ([{id, duration}], laid end to end
-// from t=0), segmentStatus, segmentPrompts, selected (segment id or null).
-// Events out: 'select' ({id}), 'resize' ({id, duration}), 'reorder' ({from, to}).
-// Continuous mousemove while dragging stays local to the widget; only settled
-// actions (mouseup after a drag, clicking) emit events.
+// Python owns the state. Props in: tracks ([{segments: [{id, duration}], hidden}]) —
+// one row per track, each an ordered list of segments laid end to end from t=0
+// *within that row*; hidden rows (e.g. the right track while mirroring) stay in
+// the array so event track indices keep pointing at the right plan track.
+// segmentStatus / segmentPrompts are flat maps keyed by segment id (ids are
+// unique project-wide). selected is {track, id} or null.
+// Events out: 'select' ({track, id}), 'resize' ({track, id, duration}),
+// 'reorder' ({track, from, to}). Continuous mousemove while dragging stays local
+// to the widget; only settled actions (mouseup after a drag, clicking) emit events.
 
 const PPS = 40;
-const LEFT = 40;
+const LEFT = 56;         // gutter width — room for the track labels
 const RULER_Y = 28;
-const SEG_TOP = 56;
+const SEG_TOP = 56;      // top of the first row
 const SEG_H = 64;
+const ROW_GAP = 12;      // vertical gap between rows
 const EDGE_TOL = 10;      // grab tolerance (px) for a segment's right edge
 const MIN_DURATION = 0.5; // keep in sync with backend/plan_ops.py
 const MIN_VISIBLE = 30;   // the ruler always spans at least this many seconds
 const TAIL_PAD = 20;      // empty room after the last segment (seconds)
+
+// Row labels by track position (index 0 = main, 1 = left/side, 2 = right/side).
+const TRACK_LABELS = ['Main', 'Left', 'Right'];
 
 const round1 = v => Math.round(v * 10) / 10;
 const round3 = v => Math.round(v * 1000) / 1000;
@@ -39,25 +47,28 @@ export default {
   `,
 
   props: {
-    segments:       { type: Array,  default: () => [] },   // [{id, duration}]
+    tracks:         { type: Array,  default: () => [] },   // [{segments:[{id,duration}], hidden}]
     segmentStatus:  { type: Object, default: () => ({}) }, // segment id -> status
     segmentPrompts: { type: Object, default: () => ({}) }, // segment id -> has prompt
-    selected:       { type: String, default: null },       // selected segment id
+    selected:       { type: Object, default: null },       // {track, id} | null
   },
 
   data() {
     return {
-      segs: [],            // local working copy ([{id, duration}])
+      trackList: [],         // local working copy (mirrors props.tracks)
       // Edge-resize drag: the segment whose right edge is grabbed.
       resizeId: null,
-      resizeStart: 0,      // that segment's start time (fixed while resizing)
+      resizeTrack: -1,       // plan index of the track being resized
+      resizeStart: 0,        // that segment's start time (fixed while resizing)
       resizeOffsetX: 0,
       resizeMoved: false,
       // Reorder drag: a block is grabbed (segDragFrom >= 0) and becomes
       // "engaged" once the pointer moves past a small threshold (so a plain
       // click still selects). dropIndex is the boundary the pointer is nearest
       // (insertion indicator); dropTo is the slot it will occupy after the move.
+      // Both drags stay within one track — other rows are untouched.
       segDragFrom: -1,
+      segDragTrack: -1,
       segDragEngaged: false,
       dropIndex: -1,
       dropTo: -1,
@@ -68,14 +79,17 @@ export default {
   },
 
   watch: {
-    // Python pushed new segments -> replace the working copy and redraw.
+    // Python pushed new tracks -> replace the working copy and redraw.
     // Skipped mid-resize, and when nothing changed, so echoes can't clobber a drag.
-    segments: {
+    tracks: {
       handler(v) {
         if (this.resizeId !== null) return;
-        const next = v.map(s => ({ id: s.id, duration: s.duration }));
-        if (JSON.stringify(next) === JSON.stringify(this.segs)) return;
-        this.segs = next;
+        const next = v.map(t => ({
+          hidden: !!t.hidden,
+          segments: t.segments.map(s => ({ id: s.id, duration: s.duration })),
+        }));
+        if (JSON.stringify(next) === JSON.stringify(this.trackList)) return;
+        this.trackList = next;
         this.resize();
       },
       immediate: true,
@@ -83,7 +97,7 @@ export default {
     },
     segmentStatus:  { handler() { this.draw(); }, deep: true },
     segmentPrompts: { handler() { this.draw(); }, deep: true },
-    selected() { this.draw(); },
+    selected:       { handler() { this.draw(); }, deep: true },
   },
 
   mounted() {
@@ -104,49 +118,85 @@ export default {
     timeToX(t) { return LEFT + t * PPS; },
     xToTime(x) { return Math.max(0, (x - LEFT) / PPS); },
 
-    // Segments are laid end to end from t=0; start = sum of earlier durations.
-    layout() {
+    // Visible rows in draw order: {tIdx (plan index), top}. Hidden tracks are
+    // skipped but keep their plan index, so events always carry the real one.
+    visRows() {
+      const rows = [];
+      let top = SEG_TOP;
+      this.trackList.forEach((t, i) => {
+        if (t.hidden) return;
+        rows.push({ tIdx: i, top });
+        top += SEG_H + ROW_GAP;
+      });
+      return rows;
+    },
+
+    // The visible row whose band contains y (gaps between rows are inert).
+    rowAt(y) {
+      for (const r of this.visRows()) {
+        if (y >= r.top && y <= r.top + SEG_H) return r;
+      }
+      return null;
+    },
+
+    // One track's segments laid end to end from t=0 within that track.
+    layoutOf(tIdx) {
+      const segs = this.trackList[tIdx] ? this.trackList[tIdx].segments : [];
       let t = 0;
-      return this.segs.map(s => {
+      return segs.map(s => {
         const start = t;
         t = round3(t + s.duration);
         return { id: s.id, start, end: t };
       });
     },
-    totalTime() {
-      const l = this.layout();
-      return l.length ? l[l.length - 1].end : 0;
+
+    // Ruler and canvas span the longest visible track (+ tail room).
+    maxTotal() {
+      let m = 0;
+      for (const r of this.visRows()) {
+        const l = this.layoutOf(r.tIdx);
+        if (l.length) m = Math.max(m, l[l.length - 1].end);
+      }
+      return m;
     },
-    // Slot boundaries: [0, end0, end1, ...] -> segments + 1 of them.
-    bounds() {
-      return [0, ...this.layout().map(s => s.end)];
+
+    // Slot boundaries of one track: [0, end0, end1, ...] -> segments + 1.
+    boundsOf(tIdx) {
+      return [0, ...this.layoutOf(tIdx).map(s => s.end)];
     },
 
     resize() {
       const c = this.$refs.canvas;
       const w = this.$refs.wrap;
       if (!c || !w) return;
-      c.width = Math.max(w.clientWidth, this.timeToX(this.totalTime() + TAIL_PAD) + LEFT);
-      c.height = SEG_TOP + SEG_H + 40;
+      c.width = Math.max(w.clientWidth, this.timeToX(this.maxTotal() + TAIL_PAD) + LEFT);
+      const rows = this.visRows();
+      // Height fits the visible rows plus a bottom margin (mirrored by
+      // timeline.timeline_height on the Python side).
+      c.height = rows.length ? rows[rows.length - 1].top + SEG_H + 40 : SEG_TOP;
       this.draw();
     },
 
-    // The right edge of a segment within EDGE_TOL of x (inside the row band).
-    // Dragging it resizes that segment; later segments ripple.
+    // The right edge of a segment within EDGE_TOL of x (inside that row's band).
+    // Dragging it resizes the segment; later segments on the track ripple.
     findResizeHandleAt(x, y) {
-      if (y < SEG_TOP || y > SEG_TOP + SEG_H) return null;
+      const row = this.rowAt(y);
+      if (!row) return null;
       let best = null, bestD = Infinity;
-      for (const s of this.layout()) {
+      for (const s of this.layoutOf(row.tIdx)) {
         const d = Math.abs(this.timeToX(s.end) - x);
-        if (d < bestD && d <= EDGE_TOL) { best = s; bestD = d; }
+        if (d < bestD && d <= EDGE_TOL) { best = { ...s, track: row.tIdx }; bestD = d; }
       }
       return best;
     },
 
     findSegAt(x, y) {
-      if (y < SEG_TOP || y > SEG_TOP + SEG_H) return null;
-      for (const s of this.layout()) {
-        if (x >= this.timeToX(s.start) && x <= this.timeToX(s.end)) return s;
+      const row = this.rowAt(y);
+      if (!row) return null;
+      for (const s of this.layoutOf(row.tIdx)) {
+        if (x >= this.timeToX(s.start) && x <= this.timeToX(s.end)) {
+          return { ...s, track: row.tIdx };
+        }
       }
       return null;
     },
@@ -171,7 +221,7 @@ export default {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
 
       // Ruler: baseline + a tick and label every 5s.
-      const rulerEnd = Math.max(MIN_VISIBLE, this.totalTime() + TAIL_PAD);
+      const rulerEnd = Math.max(MIN_VISIBLE, this.maxTotal() + TAIL_PAD);
       ctx.strokeStyle = '#34343c';
       ctx.lineWidth = 2;
       ctx.beginPath();
@@ -190,29 +240,48 @@ export default {
         ctx.fillText(t + 's', x - 8, RULER_Y - 10);
       }
 
-      this.drawVideoRow();
+      for (const row of this.visRows()) {
+        this.drawTrackRow(row.tIdx, row.top);
+      }
     },
 
-    drawVideoRow() {
+    drawTrackRow(tIdx, top) {
       const ctx = this.ctx;
+      const canvas = this.$refs.canvas;
       ctx.font = '10px -apple-system, sans-serif';
 
-      const segs = this.layout();
+      const sel = this.selected || {};
+      const isSelTrack = sel.track === tIdx;
+
+      // Faint tint marks the selected track's whole row.
+      if (isSelTrack) {
+        ctx.save();
+        ctx.fillStyle = 'rgba(91,140,255,0.07)';
+        ctx.fillRect(0, top - 3, canvas.width, SEG_H + 6);
+        ctx.restore();
+      }
+
+      // Track label in the gutter (brighter when its track is selected).
+      ctx.textAlign = 'left';
+      ctx.fillStyle = isSelTrack ? '#e6e6ea' : '#8b8b95';
+      ctx.fillText(TRACK_LABELS[tIdx] || ('Track ' + (tIdx + 1)), 8, top + SEG_H / 2 + 3);
+
+      const segs = this.layoutOf(tIdx);
       if (segs.length === 0) {
         ctx.save();
         ctx.strokeStyle = '#34343c';
         ctx.setLineDash([4, 4]);
         ctx.lineWidth = 1;
-        ctx.strokeRect(LEFT, SEG_TOP, this.timeToX(MIN_VISIBLE) - LEFT, SEG_H);
+        ctx.strokeRect(LEFT, top, this.timeToX(MIN_VISIBLE) - LEFT, SEG_H);
         ctx.restore();
         ctx.fillStyle = '#55555e';
-        ctx.fillText('No video segments yet — press Insert', LEFT + 12, SEG_TOP + SEG_H / 2 + 3);
+        ctx.fillText('No segments on this track — press Insert', LEFT + 12, top + SEG_H / 2 + 3);
         return;
       }
 
-      // While a reorder drag is engaged, the grabbed block renders "lifted".
+      // While a reorder drag is engaged on this row, the grabbed block renders "lifted".
       const liftedId =
-        this.segDragEngaged && this.segDragFrom >= 0 && segs[this.segDragFrom]
+        this.segDragEngaged && this.segDragTrack === tIdx && segs[this.segDragFrom]
           ? segs[this.segDragFrom].id
           : null;
 
@@ -221,7 +290,7 @@ export default {
         const w = Math.max(2, this.timeToX(s.end) - x1 - 2);
         const status = (this.segmentStatus && this.segmentStatus[s.id]) || 'empty';
         const colors = SEG_COLORS[status] || SEG_COLORS.empty;
-        const isSelected = this.selected === s.id;
+        const isSelected = isSelTrack && sel.id === s.id;
         const lifted = s.id === liftedId;
 
         ctx.save();
@@ -229,7 +298,7 @@ export default {
           ctx.globalAlpha = 0.35;
           ctx.setLineDash([5, 4]);
         }
-        this.roundRect(x1, SEG_TOP, w, SEG_H, 6);
+        this.roundRect(x1, top, w, SEG_H, 6);
         ctx.fillStyle = colors.fill;
         ctx.fill();
         ctx.lineWidth = isSelected ? 2 : 1;
@@ -238,7 +307,7 @@ export default {
 
         if (w >= 36) {
           const cx = x1 + w / 2;
-          const cy = SEG_TOP + SEG_H / 2;
+          const cy = top + SEG_H / 2;
           const dur = (s.end - s.start).toFixed(1) + 's';
           ctx.textAlign = 'center';
           if (w >= 90 && status !== 'empty') {
@@ -256,29 +325,30 @@ export default {
         if (w >= 16 && this.segmentPrompts && this.segmentPrompts[s.id]) {
           ctx.fillStyle = '#5b8cff';
           ctx.beginPath();
-          ctx.arc(x1 + w - 8, SEG_TOP + 8, 3, 0, Math.PI * 2);
+          ctx.arc(x1 + w - 8, top + 8, 3, 0, Math.PI * 2);
           ctx.fill();
         }
         ctx.restore();
       }
 
-      this.drawReorderIndicator();
+      this.drawReorderIndicator(tIdx, top);
     },
 
-    drawReorderIndicator() {
-      if (!this.segDragEngaged || this.dropIndex < 0) return;
-      if (this.dropTo === this.segDragFrom) return; // no-op drop
+    // Insertion indicator for the engaged reorder drag — drawn on that row only.
+    drawReorderIndicator(tIdx, top) {
+      if (!this.segDragEngaged || this.segDragTrack !== tIdx) return;
+      if (this.dropIndex < 0 || this.dropTo === this.segDragFrom) return; // no-op drop
       const ctx = this.ctx;
-      const bx = this.timeToX(this.bounds()[this.dropIndex]);
+      const bx = this.timeToX(this.boundsOf(tIdx)[this.dropIndex]);
 
       ctx.save();
       ctx.strokeStyle = '#5b8cff';
       ctx.lineWidth = 3;
       ctx.beginPath();
-      ctx.moveTo(bx, SEG_TOP - 8);
-      ctx.lineTo(bx, SEG_TOP + SEG_H + 8);
+      ctx.moveTo(bx, top - 8);
+      ctx.lineTo(bx, top + SEG_H + 8);
       ctx.stroke();
-      const cy = SEG_TOP - 13;
+      const cy = top - 13;
       ctx.fillStyle = '#5b8cff';
       ctx.beginPath();
       ctx.moveTo(bx, cy - 6);
@@ -291,9 +361,9 @@ export default {
     },
 
     // ---- events out -------------------------------------------------------
-    emitSelect(id) { this.$emit('select', { id }); },
-    emitResize(id, duration) { this.$emit('resize', { id, duration }); },
-    emitReorder(from, to) { this.$emit('reorder', { from, to }); },
+    emitSelect(track, id) { this.$emit('select', { track, id }); },
+    emitResize(track, id, duration) { this.$emit('resize', { track, id, duration }); },
+    emitReorder(track, from, to) { this.$emit('reorder', { track, from, to }); },
 
     // ---- mouse handling ---------------------------------------------------
     pos(e) {
@@ -311,6 +381,7 @@ export default {
       const h = this.findResizeHandleAt(x, y);
       if (h) {
         this.resizeId = h.id;
+        this.resizeTrack = h.track;
         this.resizeStart = h.start;
         this.resizeOffsetX = this.timeToX(h.end) - x;
         return;
@@ -319,9 +390,10 @@ export default {
       // Grabbed a block interior -> potential reorder drag (engages on movement).
       const seg = this.findSegAt(x, y);
       if (seg) {
-        const idx = this.layout().findIndex(s => s.id === seg.id);
+        const idx = this.layoutOf(seg.track).findIndex(s => s.id === seg.id);
         if (idx >= 0) {
           this.segDragFrom = idx;
+          this.segDragTrack = seg.track;
           this.segDragEngaged = false;
           this.dropIndex = -1;
           this.dropTo = -1;
@@ -335,7 +407,8 @@ export default {
 
       if (this.resizeId !== null) {
         this.resizeMoved = true;
-        const seg = this.segs.find(s => s.id === this.resizeId);
+        const track = this.trackList[this.resizeTrack];
+        const seg = track ? track.segments.find(s => s.id === this.resizeId) : null;
         if (seg) {
           const end = this.xToTime(x + this.resizeOffsetX);
           seg.duration = Math.max(MIN_DURATION, round1(end - this.resizeStart));
@@ -350,10 +423,11 @@ export default {
           if (Math.hypot(x - this.downX, y - this.downY) <= 4) return;
           this.segDragEngaged = true;
         }
-        // Snap to the nearest slot boundary. Dropping at boundary b inserts
-        // before original slot b, so a segment dragged from an earlier slot
-        // lands one to the left ("release just past itself" is a no-op).
-        const bounds = this.bounds();
+        // Snap to the nearest slot boundary *on the dragged segment's track*.
+        // Dropping at boundary b inserts before original slot b, so a segment
+        // dragged from an earlier slot lands one to the left ("release just past
+        // itself" is a no-op).
+        const bounds = this.boundsOf(this.segDragTrack);
         const n = bounds.length;
         if (n >= 3) { // at least two segments to reorder
           let best = -1, bestD = Infinity;
@@ -381,20 +455,24 @@ export default {
     onUp() {
       if (this.resizeId !== null) {
         const id = this.resizeId;
+        const track = this.resizeTrack;
         this.resizeId = null;
+        this.resizeTrack = -1;
         if (this.resizeMoved) {
-          const seg = this.segs.find(s => s.id === id);
-          if (seg) this.emitResize(id, seg.duration); // settled
+          const t = this.trackList[track];
+          const seg = t ? t.segments.find(s => s.id === id) : null;
+          if (seg) this.emitResize(track, id, seg.duration); // settled
         }
       }
 
       if (this.segDragFrom >= 0) {
         let didReorder = false;
         if (this.segDragEngaged && this.dropTo >= 0 && this.dropTo !== this.segDragFrom) {
-          this.emitReorder(this.segDragFrom, this.dropTo);
+          this.emitReorder(this.segDragTrack, this.segDragFrom, this.dropTo);
           didReorder = true;
         }
         this.segDragFrom = -1;
+        this.segDragTrack = -1;
         this.segDragEngaged = false;
         this.dropIndex = -1;
         this.dropTo = -1;
@@ -411,10 +489,13 @@ export default {
       if (this.suppressNextClick) { this.suppressNextClick = false; return; }
 
       const { x, y } = this.pos(e);
-      if (y < SEG_TOP || y > SEG_TOP + SEG_H) return; // outside the row: inert
+      const row = this.rowAt(y);
+      if (!row) return; // above/below the rows or in a gap: inert
 
       const seg = this.findSegAt(x, y);
-      this.emitSelect(seg ? seg.id : null); // empty space clears the selection
+      // Clicking a segment selects it (and its track); clicking anywhere else in
+      // the row — empty space or the gutter label — selects just that track.
+      this.emitSelect(row.tIdx, seg ? seg.id : null);
     },
   },
 };
