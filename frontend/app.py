@@ -631,6 +631,8 @@ def build_page() -> None:
                 'prompt': seg.prompt or '',
                 'start_image_url': _image_url(_image_name(seg.start_image_path)),
                 'end_image_url': _image_url(_image_name(seg.end_image_path)),
+                # Load tab: preview of the segment's current clip, if it has one.
+                'clip_url': clip_url(seg),
                 'status_text': f'Status: {seg.status}{err}',
                 'generate_busy': seg.status in ('queued', 'rendering'),
                 'history_options': history_opts,

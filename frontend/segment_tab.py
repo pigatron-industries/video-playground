@@ -213,6 +213,13 @@ class SegmentTab:
 
                     # ---- Load tab: bring in an existing video -------------
                     with ui.tab_panel(load_tab):
+                        # Preview of the segment's current clip (first frame), so
+                        # it's visible what the uploader below would replace.
+                        # Hidden while the segment has no clip; app.py feeds the
+                        # URL through set_segment().
+                        self.clip_preview = ui.html('').classes('w-full')
+                        self.clip_preview.visible = False
+
                         # Upload a video directly as this segment's clip — the
                         # alternative to generating one from frames on the other
                         # tab. The uploader also accepts clips dragged in from
@@ -347,11 +354,28 @@ class SegmentTab:
         img.source = url
         img.visible = bool(url)
 
+    def _set_clip_preview(self, url: str | None) -> None:
+        """Show the segment's current clip above the Load-tab uploader.
+
+        preload="metadata" makes the browser fetch just enough to paint the
+        first frame as a thumbnail — no full clip download (same trick as the
+        Media tab's video rows). Empty content when there's no clip, so a stale
+        preview can't linger (and stop loading) after switching segments."""
+        if url:
+            self.clip_preview.content = (
+                f'<video src="{url}" preload="metadata" muted playsinline '
+                f'style="width:100%; height:140px; object-fit:contain; '
+                f'background:#1a1a1e; border:1px solid #34343c"></video>'
+            )
+        else:
+            self.clip_preview.content = ''
+        self.clip_preview.visible = bool(url)
+
     def set_segment(self, view: dict) -> None:
         """Show the panel and populate it from a plain ``view`` dict.
 
         Expected keys (all optional): ``prompt``,
-        ``start_image_url``, ``end_image_url``, ``status_text``,
+        ``start_image_url``, ``end_image_url``, ``clip_url``, ``status_text``,
         ``generate_busy``, ``history_options`` ({path: label}),
         ``show_start_copy``, ``show_end_copy``, ``duration``.
         """
@@ -368,6 +392,8 @@ class SegmentTab:
         end_url = view.get('end_image_url')
         self._set_thumb(self.start_thumb, start_url)
         self._set_thumb(self.end_thumb, end_url)
+        # The Load tab's preview shows the segment's current clip (if any).
+        self._set_clip_preview(view.get('clip_url'))
         # Corner delete buttons only make sense when a frame is set; the copy
         # buttons only when there is something to copy.
         self.start_delete.visible = bool(start_url)
