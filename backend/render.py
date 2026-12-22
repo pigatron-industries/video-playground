@@ -213,24 +213,30 @@ def _mux_audio_bed(video_path: Path, audio_items: list[tuple[str, float]]) -> No
     Each clip is trimmed to its segment's length so the bed lines up with the
     picture timeline; inputs are resampled to a common rate before concatenation
     because uploaded clips can differ in codec/sample layout. The bed is cached
-    under renders/ keyed by clip identities + lengths, so an unchanged audio
-    track isn't re-encoded on every concat; -shortest trims whichever of
-    picture/sound runs longer."""
+    under a fixed renders/audio.m4a name (its .key sidecar records the clip
+    identities + lengths it was built from), so an unchanged audio track isn't
+    re-encoded on every concat and edited tracks overwrite the old bed instead
+    of leaving orphans; -shortest trims whichever of picture/sound runs longer."""
     root = project_dir()
-    bed_path = root / "renders" / f"audio-{_audio_strip_key(audio_items)}.m4a"
-    if not bed_path.exists():
-        parts = []
-        for i, (clip, dur) in enumerate(audio_items):
-            parts.append(f"[{i}:a]atrim=end={dur:.3f},asetpts=PTS-STARTPTS,"
-                         f"aformat=sample_rates=48000:channel_layouts=stereo[a{i}]")
-        parts.append("".join(f"[a{i}]" for i in range(len(audio_items)))
-                     + f"concat=n={len(audio_items)}:v=0:a=1[out]")
-        args = ["ffmpeg", "-y"]
-        for clip, _dur in audio_items:
-            args += ["-i", str(clip)]
-        args += ["-filter_complex", ";".join(parts), "-map", "[out]",
-                 "-c:a", "aac", "-b:a", "192k"]
-        _run_ffmpeg_to(args, bed_path)
+    bed_path = root / "renders" / "audio.m4a"
+    key = _audio_strip_key(audio_items)
+    with _path_lock(bed_path):
+        if not _sidecar_matches(bed_path, key):
+            parts = []
+            for i, (clip, dur) in enumerate(audio_items):
+                parts.append(f"[{i}:a]atrim=end={dur:.3f},asetpts=PTS-STARTPTS,"
+                             f"aformat=sample_rates=48000:channel_layouts=stereo[a{i}]")
+            parts.append("".join(f"[a{i}]" for i in range(len(audio_items)))
+                         + f"concat=n={len(audio_items)}:v=0:a=1[out]")
+            args = ["ffmpeg", "-y"]
+            for clip, _dur in audio_items:
+                args += ["-i", str(clip)]
+            args += ["-filter_complex", ";".join(parts), "-map", "[out]",
+                     "-c:a", "aac", "-b:a", "192k"]
+            _run_ffmpeg_to(args, bed_path)
+            # Stamp only after the encode succeeded; a crash in between leaves a
+            # mismatch that triggers a re-render.
+            _sidecar(bed_path).write_text(key)
 
     tmp = video_path.with_name(f".final-muxed-{os.getpid()}.mp4")
     try:
@@ -250,13 +256,14 @@ def _mux_audio_bed(video_path: Path, audio_items: list[tuple[str, float]]) -> No
 #
 # The live compositor widget (frontend/compositor.js) plays each track's clips
 # directly in the browser. This is the pre-rendered version of the same thing:
-# per-track concat strips (content-addressed, so unchanged tracks are reused)
-# assembled by one ffmpeg pass into side-by-side cells — thirds for three
-# tracks, halves for two, full frame for one — with mirror-right slots flipped
-# and shorter tracks frozen onto their last frame. The result is cached under
-# renders/ keyed by the plan's content (clip identities + durations + layout),
-# so "the file exists" means "it's fresh". The final export can reuse this same
-# assembly pass with different encoding settings.
+# per-track concat strips assembled by one ffmpeg pass into side-by-side cells —
+# thirds for three tracks, halves for two, full frame for one — with mirror-right
+# slots flipped and shorter tracks frozen onto their last frame. Every artifact
+# has a fixed filename (composite.mp4, tracks/track-<n>.mp4) so re-renders
+# overwrite in place instead of piling up orphans; a small .key sidecar beside
+# each records the content key it was rendered from, and that — not the name —
+# is what decides freshness. The final export can reuse this same assembly pass
+# with different encoding settings.
 # ---------------------------------------------------------------------------
 
 # Preview encodings: fast to produce, keyframes about every second so scrubbing
@@ -265,10 +272,6 @@ def _mux_audio_bed(video_path: Path, audio_items: list[tuple[str, float]]) -> No
 STRIP_CRF = "18"
 COMPOSITE_CRF = "20"
 PRESET = "fast"
-
-# How many cached artifacts to keep before pruning the oldest (by mtime).
-KEEP_COMPOSITES = 12
-KEEP_STRIPS = 60
 
 # Process-wide locks keyed by output path. NiceGUI runs one page instance per
 # browser tab, so every open tab schedules its own composite renders — without
@@ -308,6 +311,25 @@ def _run_ffmpeg_to(args: list[str], out_path: Path) -> None:
         os.replace(tmp, out_path)
     finally:
         tmp.unlink(missing_ok=True)  # a no-op once the rename succeeded
+
+
+def _sidecar(path: Path) -> Path:
+    """The little text file beside a fixed-name artifact that records which
+    content key it was rendered from. The filename alone no longer implies
+    freshness (re-renders overwrite the same name), so the sidecar decides."""
+    return path.with_name(f"{path.stem}.key")
+
+
+def _sidecar_matches(path: Path, key: str) -> bool:
+    """True when ``path`` exists and its sidecar records exactly ``key`` — a
+    complete artifact of the current content, not a stale one from an earlier
+    plan (or a half-finished render that never got stamped)."""
+    if not path.exists():
+        return False
+    try:
+        return _sidecar(path).read_text().strip() == key
+    except OSError:
+        return False
 
 
 def _output_is_decodable(path: Path) -> bool:
@@ -418,11 +440,20 @@ def composite_key(plan: RenderPlan | None) -> str | None:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
 
-def composite_path(key: str, base_dir: Path | None = None) -> Path:
-    """Where the composited preview for ``key`` lives — flat in renders/ so the
-    existing /api/projects/renders route serves it."""
+def composite_path(base_dir: Path | None = None) -> Path:
+    """Where the composited preview lives — a fixed name in renders/ so every
+    re-render overwrites it instead of leaving orphans behind (freshness is
+    tracked by the .key sidecar beside it). Flat in renders/ so the existing
+    /api/projects/renders route serves it."""
     root = project_dir() if base_dir is None else base_dir
-    return root / "renders" / f"composite-{key}.mp4"
+    return root / "renders" / "composite.mp4"
+
+
+def composite_is_fresh(key: str, base_dir: Path | None = None) -> bool:
+    """True when a composited preview for content ``key`` exists on disk — the
+    fixed-name mp4 is there *and* its sidecar records this exact key."""
+    root = project_dir() if base_dir is None else base_dir
+    return _sidecar_matches(composite_path(root), key)
 
 
 def _track_strip_key(track: Track) -> str:
@@ -483,36 +514,22 @@ def render_track_strip(track: Track, out_path: Path) -> Path:
     return out_path
 
 
-def _prune_old(directory: Path, pattern: str, keep: int) -> None:
-    """Delete files matching ``pattern`` beyond the newest ``keep`` (by mtime).
-
-    Cached strips/composites accumulate as the plan evolves; pruning keeps the
-    folder bounded without ever touching anything recently written."""
-    try:
-        files = sorted(directory.glob(pattern), key=lambda p: p.stat().st_mtime)
-    except OSError:
-        return
-    for stale in files[:-keep]:
-        try:
-            stale.unlink()
-        except OSError:
-            pass
-
-
 def render_composite(plan: RenderPlan, base_dir: Path | None = None) -> Path:
     """Render the plan's composited preview video and return its path.
 
-    Two stages: per-track concat strips (content-addressed under renders/tracks/,
-    so only tracks whose clips or durations changed are re-rendered), then one
+    Two stages: per-track concat strips (fixed-name under renders/tracks/, so
+    only tracks whose clips or durations changed are re-rendered), then one
     assembly pass that scales each strip into its cell — letterboxed like the
     live preview's ``object-fit: contain`` — flips mirror slots, freezes shorter
-    tracks onto their last frame (tpad) and stacks them side by side. The output
-    is named after :func:`composite_key`, so an existing file *is* a fresh one;
-    re-calling with an unchanged plan is a no-op. Writes are atomic (temp file +
-    rename) and every artifact passes a decode check before it's cached, so a
-    corrupt or interrupted render is deleted and retried rather than served as
-    black forever. A per-path lock keeps concurrent callers (one scheduler per
-    browser tab) from rendering the same key twice at once.
+    tracks onto their last frame (tpad) and stacks them side by side. Every
+    artifact has a fixed filename and carries a .key sidecar recording the
+    content it was rendered from, so re-renders overwrite in place instead of
+    leaving orphans behind; re-calling with an unchanged plan is a no-op. Writes
+    are atomic (temp file + rename) and every artifact passes a decode check
+    before its sidecar is stamped, so a corrupt or interrupted render is deleted
+    and retried rather than served as black forever. A per-path lock keeps
+    concurrent callers (one scheduler per browser tab) from rendering the same
+    key twice at once.
 
     ``base_dir`` overrides the active project folder — callers that snapshot a
     plan for a background thread pass the folder it was taken from, so switching
@@ -523,26 +540,34 @@ def render_composite(plan: RenderPlan, base_dir: Path | None = None) -> Path:
         raise ValueError("plan is not ready for compositing (segments without clips?)")
 
     root = project_dir() if base_dir is None else base_dir
-    out_path = composite_path(key, root)
+    out_path = composite_path(root)
     # One render per output path at a time (see _path_locks): the loser of the
     # race waits here and then finds the file already fresh.
     with _path_lock(out_path):
-        if out_path.exists():
+        # Fixed filename: an existing mp4 only counts as fresh when its sidecar
+        # records this exact plan's key — not merely because it exists.
+        if _sidecar_matches(out_path, key):
             return out_path
 
         tracks_dir = root / "renders" / "tracks"
         tracks_dir.mkdir(parents=True, exist_ok=True)
 
         # Stage 1 — strips for the distinct source tracks (a mirror slot reuses
-        # the left track's strip; it gets flipped during assembly instead).
+        # the left track's strip; it gets flipped during assembly instead). Each
+        # has a fixed per-track-index name, so re-renders overwrite in place.
         strips: dict[int, Path] = {}
         for slot in layout:
             t_idx = slot["track"]
             if t_idx not in strips:
-                spath = tracks_dir / f"track-{_track_strip_key(plan.tracks[t_idx])}.mp4"
+                track = plan.tracks[t_idx]
+                skey = _track_strip_key(track)
+                spath = tracks_dir / f"track-{t_idx}.mp4"
                 with _path_lock(spath):
-                    if not spath.exists():
-                        render_track_strip(plan.tracks[t_idx], spath)
+                    if not _sidecar_matches(spath, skey):
+                        render_track_strip(track, spath)
+                        # Stamp only a validated strip (render_track_strip raises
+                        # on a failed decode check), so a corrupt one is retried.
+                        _sidecar(spath).write_text(skey)
                 strips[t_idx] = spath
 
         # Stage 2 — assembly. Probe each strip for its real length (trim rounding can
@@ -582,12 +607,25 @@ def render_composite(plan: RenderPlan, base_dir: Path | None = None) -> Path:
         _run_ffmpeg_to(args, out_path)
 
         if not _output_is_decodable(out_path):
-            # Never cache a corrupt composite: 'exists' means fresh, and a broken
-            # mp4 would show black in the browser with nothing to re-render it.
-            # Deleting lets the next scheduler tick try again (after backoff).
+            # Never cache a corrupt composite: without a sidecar stamp nothing
+            # claims it is fresh, and a broken mp4 would show black in the
+            # browser with nothing to re-render it. Deleting lets the next
+            # scheduler tick try again (after backoff).
             out_path.unlink(missing_ok=True)
             raise RuntimeError(f"composite render failed validation: {out_path}")
 
-    _prune_old(tracks_dir, "track-*.mp4", KEEP_STRIPS)
-    _prune_old(root / "renders", "composite-*.mp4", KEEP_COMPOSITES)
+        # Stamp the sidecar only after the video is on disk and validated, so a
+        # crash in between leaves a mismatch that triggers a re-render.
+        _sidecar(out_path).write_text(key)
+
+    # Fixed names keep at most one strip per track index; drop leftovers from
+    # tracks that no longer exist so renders/ never accumulates orphans.
+    for spath in sorted(tracks_dir.glob("track-*.mp4")):
+        try:
+            idx = int(spath.stem[len("track-"):])
+        except ValueError:
+            continue
+        if idx >= len(plan.tracks):
+            spath.unlink(missing_ok=True)
+            _sidecar(spath).unlink(missing_ok=True)
     return out_path

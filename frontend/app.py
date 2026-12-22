@@ -40,8 +40,8 @@ from backend.plan_ops import (
 )
 from backend.queue import render_queue
 from backend.render import (
+    composite_is_fresh,
     composite_key,
-    composite_path,
     concat_segments,
     extract_audio_clip,
     render_composite,
@@ -305,14 +305,17 @@ def audio_payload(plan: RenderPlan | None) -> dict | None:
 
 def rendered_composite_slots(plan: RenderPlan, key: str) -> list[dict]:
     """The compositor payload for the *rendered* composite: one full-width slot
-    playing the assembled mp4 (renders/composite-<key>.mp4) as a single segment
+    playing the assembled mp4 (renders/composite.mp4) as a single segment
     spanning the whole timeline. The widget's seek/boundary logic degenerates to
     a plain scrub of that file — same playhead contract as live slots."""
-    name = f'composite-{key}.mp4'
+    name = 'composite.mp4'
     return [{
         'label': 'Composite', 'mirror': False,
+        # ?v=<key> busts the browser cache when a re-render overwrites the
+        # fixed filename with new content.
         'segments': [{'id': name, 'duration': round(plan.duration, 3),
-                      'url': f'/api/projects/renders/{name}', 'status': 'done'}],
+                      'url': f'/api/projects/renders/{name}?v={key}',
+                      'status': 'done'}],
     }]
 
 
@@ -586,11 +589,12 @@ def build_page() -> None:
             refresh path.
 
             Prefers the rendered composite when a fresh one exists for this plan
-            (its content key matches an mp4 in renders/); otherwise falls back to
-            live per-track slots. The corner badge names whichever mode shows."""
+            (the fixed-name mp4 in renders/ whose sidecar records this plan's
+            content key); otherwise falls back to live per-track slots. The corner
+            badge names whichever mode shows."""
             if plan is not None and is_open():
                 key = composite_key(plan)
-                if key is not None and composite_path(key).exists():
+                if key is not None and composite_is_fresh(key):
                     slots = rendered_composite_slots(plan, key)
                     mode = 'rendered'
                 else:
@@ -626,7 +630,7 @@ def build_page() -> None:
             if not is_open() or state['comp_rendering']:
                 return
             key = composite_key(plan) if plan is not None else None
-            if key is None or composite_path(key).exists():
+            if key is None or composite_is_fresh(key):
                 state['comp_wait'] = None
                 return
             now = time.monotonic()

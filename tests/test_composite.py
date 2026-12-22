@@ -214,26 +214,24 @@ def test_render_composite_strips_and_assembly(tmp_path: Path, monkeypatch) -> No
     main_segs = [_seg(clip='m1'), _seg(seconds=3.0, clip='m2')]   # 5s total
     left_segs = [_seg(clip='l1')]                                  # 2s
     plan = _plan(main_segs, left_segs)
-    main_strip = f"track-{render_mod._track_strip_key(Track(segments=main_segs))}.mp4"
-    left_strip = f"track-{render_mod._track_strip_key(Track(segments=left_segs))}.mp4"
+    # Strips carry fixed per-track-index names: main is track 0, left is track 1.
     # Real strip lengths: main 5s, left 2s (the shorter one gets frozen).
     monkeypatch.setattr(render_mod, 'probe_duration',
-                        lambda p: {main_strip: 5.0, left_strip: 2.0}.get(Path(p).name))
+                        lambda p: {'track-0.mp4': 5.0, 'track-1.mp4': 2.0}.get(Path(p).name))
 
-    key = render_mod.composite_key(plan)
     out = render_mod.render_composite(plan, base_dir=tmp_path)
 
-    assert out == tmp_path / 'renders' / f'composite-{key}.mp4'
+    assert out == tmp_path / 'renders' / 'composite.mp4'
     assert out.exists()
 
     # One strip per track + one assembly pass.
     assert len(calls) == 3
     tracks_dir = tmp_path / 'renders' / 'tracks'
-    assert {p.name for p in tracks_dir.glob('track-*.mp4')} == {main_strip, left_strip}
+    assert {p.name for p in tracks_dir.glob('track-*.mp4')} == {'track-0.mp4', 'track-1.mp4'}
 
     assembly = calls[-1]
     # Inputs are the strips in screen order: Left first, then Main.
-    assert _inputs_of(assembly) == [str(tracks_dir / left_strip), str(tracks_dir / main_strip)]
+    assert _inputs_of(assembly) == [str(tracks_dir / 'track-1.mp4'), str(tracks_dir / 'track-0.mp4')]
 
     chains = _filter_chains(assembly[assembly.index('-filter_complex') + 1])
     # Letterboxed cells — halves of the project frame for two tracks.
@@ -303,7 +301,7 @@ def test_render_composite_caches_strips_and_composite(tmp_path: Path, monkeypatc
     render_mod.render_composite(plan, base_dir=tmp_path)
     assert len(calls) == 3  # two strips + assembly
 
-    # Unchanged plan: the composite already exists — nothing runs.
+    # Unchanged plan: the composite's sidecar key matches — nothing runs.
     render_mod.render_composite(plan, base_dir=tmp_path)
     assert len(calls) == 3
 
@@ -313,8 +311,61 @@ def test_render_composite_caches_strips_and_composite(tmp_path: Path, monkeypatc
     assert len(calls) == 5  # one new strip + assembly; the left strip is reused
 
     tracks_dir = tmp_path / 'renders' / 'tracks'
-    # The stale main strip stays cached (pruning keeps far more than this).
-    assert len(list(tracks_dir.glob('track-*.mp4'))) == 3
+    # Fixed names: the re-rendered main strip overwrote track-0.mp4 in place.
+    assert {p.name for p in tracks_dir.glob('track-*.mp4')} == {'track-0.mp4', 'track-1.mp4'}
+    # The composite sidecar now records the edited plan's key.
+    assert (tmp_path / 'renders' / 'composite.key').read_text() == render_mod.composite_key(plan)
+
+
+def test_rerender_overwrites_in_place_without_orphans(tmp_path: Path, monkeypatch) -> None:
+    # Fixed filenames + sidecar keys: an edit re-renders into the same files
+    # instead of leaving a new composite-<key>.mp4 (and strip) behind each time.
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls)
+    plan = _plan([_seg(clip='m')], [_seg(clip='l')])
+    render_mod.render_composite(plan, base_dir=tmp_path)
+
+    # Swap the main track's clip: new content key, same fixed names.
+    plan.tracks[0].segments[0].output_path = _clip('m2')
+    out = render_mod.render_composite(plan, base_dir=tmp_path)
+
+    assert out == tmp_path / 'renders' / 'composite.mp4'
+    # Only the changed track's strip re-rendered (track-1 was reused).
+    assert len(calls) == 5  # first pass: 2 strips + assembly; second: 1 strip + assembly
+    files = sorted(str(p.relative_to(tmp_path / 'renders'))
+                   for p in (tmp_path / 'renders').rglob('*') if p.is_file())
+    assert files == ['composite.key', 'composite.mp4',
+                     'tracks/track-0.key', 'tracks/track-0.mp4',
+                     'tracks/track-1.key', 'tracks/track-1.mp4']
+
+
+def test_removed_track_strip_is_cleaned_up(tmp_path: Path, monkeypatch) -> None:
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls)
+    plan = _plan([_seg(clip='m')], [_seg(clip='l')])
+    render_mod.render_composite(plan, base_dir=tmp_path)
+    assert (tmp_path / 'renders' / 'tracks' / 'track-1.mp4').exists()
+
+    # Drop the left track: its fixed-name strip is removed so renders/ stays clean.
+    plan.tracks.pop()
+    render_mod.render_composite(plan, base_dir=tmp_path)
+    tracks_dir = tmp_path / 'renders' / 'tracks'
+    assert {p.name for p in tracks_dir.glob('track-*.mp4')} == {'track-0.mp4'}
+    assert not (tracks_dir / 'track-1.key').exists()
+
+
+def test_audio_bed_uses_a_fixed_name(tmp_path: Path, monkeypatch) -> None:
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls)
+    (tmp_path / 'renders').mkdir(parents=True)
+    # The bed lands in the active project's renders/ — point that at tmp_path.
+    monkeypatch.setattr(render_mod, 'project_dir', lambda: tmp_path)
+    items = [(_clip('a'), 2.0)]
+
+    render_mod._mux_audio_bed(tmp_path / 'final.mp4', items)
+
+    assert (tmp_path / 'renders' / 'audio.m4a').exists()
+    assert (tmp_path / 'renders' / 'audio.key').read_text() == render_mod._audio_strip_key(items)
 
 
 def test_render_composite_requires_ready_plan(tmp_path: Path) -> None:
@@ -359,8 +410,9 @@ def test_corrupt_composite_is_deleted_not_cached(tmp_path: Path, monkeypatch) ->
     with pytest.raises(RuntimeError):
         render_mod.render_composite(plan, base_dir=tmp_path)
 
-    key = render_mod.composite_key(plan)
-    assert not (tmp_path / 'renders' / f'composite-{key}.mp4').exists()
+    assert not (tmp_path / 'renders' / 'composite.mp4').exists()
+    # No sidecar stamp either — nothing claims the failed render is fresh.
+    assert not (tmp_path / 'renders' / 'composite.key').exists()
     # The validated strips stay cached so the retry only redoes assembly.
     tracks_dir = tmp_path / 'renders' / 'tracks'
     assert len(list(tracks_dir.glob('track-*.mp4'))) == 2
@@ -378,7 +430,7 @@ def test_corrupt_strip_is_deleted_and_raises(tmp_path: Path, monkeypatch) -> Non
     # The strip that failed validation is gone (a retry re-renders it), and no
     # composite was written from garbage input.
     assert not list((tmp_path / 'renders' / 'tracks').glob('track-*.mp4'))
-    assert not list((tmp_path / 'renders').glob('composite-*.mp4'))
+    assert not (tmp_path / 'renders' / 'composite.mp4').exists()
 
 
 def test_render_leaves_no_temp_files(tmp_path: Path, monkeypatch) -> None:
@@ -393,18 +445,6 @@ def test_render_leaves_no_temp_files(tmp_path: Path, monkeypatch) -> None:
     assert not leftovers
 
 
-def test_prune_old_keeps_newest(tmp_path: Path) -> None:
-    d = tmp_path / 'renders'
-    d.mkdir(parents=True)
-    for i in range(15):
-        f = d / f'composite-{i:02d}.mp4'
-        f.write_bytes(b'x')
-        os.utime(f, (1_600_000_000 + i * 10,) * 2)
-    render_mod._prune_old(d, 'composite-*.mp4', 12)
-    remaining = sorted(p.name for p in d.glob('composite-*.mp4'))
-    assert remaining == [f'composite-{i:02d}.mp4' for i in range(3, 15)]
-
-
 # --- frontend payload ----------------------------------------------------------
 
 def test_rendered_composite_slots_payload() -> None:
@@ -414,7 +454,8 @@ def test_rendered_composite_slots_payload() -> None:
     slot = slots[0]
     assert slot['mirror'] is False
     seg = slot['segments'][0]
-    # The URL must match the /api/projects/renders/{filename} route.
-    assert seg['url'] == '/api/projects/renders/composite-deadbeefcafe1234.mp4'
+    # The URL must match the /api/projects/renders/{filename} route; ?v=<key>
+    # busts the browser cache when a re-render overwrites the fixed name.
+    assert seg['url'] == '/api/projects/renders/composite.mp4?v=deadbeefcafe1234'
     assert seg['duration'] == 2.5
     assert seg['status'] == 'done'

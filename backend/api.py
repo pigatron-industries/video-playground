@@ -74,9 +74,10 @@ def get_clip(filename: str) -> FileResponse:
 
 
 # ---------------------------------------------------------------------------
-# Derived renders — content-addressed (<sha256>.mp4) videos the app rendered
-# from project media, kept in renders/ so they never mix with the raw clips/
-# folder. (Nothing writes there yet; served for older projects' derived files.)
+# Derived renders — fixed-name artifacts the app rendered from project media
+# (composite.mp4, tracks/track-<n>.mp4, audio.m4a), kept in renders/ so they
+# never mix with the raw clips/ folder. Re-renders overwrite them in place; a
+# .key sidecar beside each records the content key it was rendered from.
 # ---------------------------------------------------------------------------
 @router.get("/projects/renders/{filename}")
 def get_render(filename: str) -> FileResponse:
