@@ -16,6 +16,7 @@ from backend.models import RenderPlan, Segment, Track
 from backend.render import composite_layout
 from frontend.app import (
     audio_flag,
+    audio_payload,
     compositor_slots,
     mirror_flag,
     set_audio_track,
@@ -113,6 +114,47 @@ def test_compositor_slots_exclude_audio_track() -> None:
     set_audio_track(plan, True)
     slots = compositor_slots(plan)
     assert [s['label'] for s in slots] == ['Main']  # audio gets no slot
+
+
+# -- soundtrack payload (compositor preview playback) -------------------------
+
+def test_audio_payload_none_without_track() -> None:
+    plan = _video_plan(1)
+    assert audio_payload(plan) is None
+    assert audio_payload(None) is None
+
+
+def test_audio_payload_none_when_track_empty() -> None:
+    plan = _video_plan(1)
+    set_audio_track(plan, True)  # track exists but holds no segments yet
+    assert audio_payload(plan) is None
+
+
+def test_audio_payload_shape_and_urls() -> None:
+    done = lambda: Segment(duration_frames=48, status='done', output_path='/x/clips/song.m4a')
+    plan = _video_plan(1)
+    set_audio_track(plan, True)
+    plan.audio_track.segments = [done(), Segment(duration_frames=24)]  # second has no clip yet
+    payload = audio_payload(plan)
+    assert payload is not None
+    segs = payload['segments']
+    assert len(segs) == 2
+    assert segs[0]['url'] == '/api/projects/clips/song.m4a'
+    assert segs[0]['duration'] == 2.0  # 48 frames at the default fps, in seconds
+    assert segs[1]['url'] is None      # not rendered/assigned yet — widget stays silent there
+    assert segs[1]['status'] != 'done'
+
+
+def test_audio_payload_survives_track_count_changes() -> None:
+    """The soundtrack payload reads plan.audio_track, so resizing video tracks
+    never disturbs it."""
+    done = lambda: Segment(duration_frames=24, status='done', output_path='/x/clips/a.m4a')
+    plan = _video_plan(1)
+    set_audio_track(plan, True)
+    plan.audio_track.segments.append(done())
+    before = audio_payload(plan)
+    set_track_count(plan, 3)
+    assert audio_payload(plan) == before
 
 
 def test_tracks_payload_carries_kind() -> None:

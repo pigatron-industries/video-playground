@@ -5,7 +5,8 @@
 // mirror, segments:[{id, duration, url, status, mirror}]})] — one slot per
 // visible track in display order (left / main / right thirds), each segment
 // carrying its clip URL (null until rendered), render status and per-segment
-// mirror flag; cursor is an external
+// mirror flag; audio is the soundtrack payload ({segments:[...]} | null) for
+// the hidden <audio> element; cursor is an external
 // seek target {t, seq} — seq makes every push distinct so re-seeking to the
 // same time still lands. Events out: 'tick' ({t}) while playing, so app.py can
 // drive the timeline playhead.
@@ -23,6 +24,11 @@
 // decoder — the rAF clock only advances the playhead and corrects: it swaps src
 // at segment boundaries and re-seeks an element that has drifted more than
 // SEEK_EPS, so steady-state playback involves no per-frame seeking.
+//
+// The audio track rides along as a soundtrack payload ({segments:[...]} | null):
+// one hidden <audio> element plays its clips on the same global clock — boundary
+// swaps and drift correction mirror the video slots, minus any picture. The
+// toolbar's mute toggle silences it without pausing playback.
 
 const SEEK_EPS = 0.5;      // native playback only re-seeks past this much drift
 const TICK_MS = 200;       // playhead-follow emit interval while playing
@@ -47,9 +53,18 @@ export default {
                        width:30px;height:24px;font-size:13px;cursor:pointer;line-height:1;padding:0"
                 :style="{color: loop ? '#4dd0e1' : '#c9c9d2',
                          borderColor: loop ? '#4dd0e1' : '#3a3a42'}">↻</button>
+        <button v-if="hasAudio" @click="toggleMute" :title="muted ? 'Unmute' : 'Mute'"
+                style="background:#2b2b31;border:1px solid #3a3a42;border-radius:6px;
+                       width:30px;height:24px;font-size:12px;cursor:pointer;line-height:1;padding:0"
+                :style="{color: muted ? '#55555e' : '#c9c9d2'}">
+          {{ muted ? '🔇' : '🔊' }}
+        </button>
         <span style="margin-left:auto;color:#8b8b95;font-size:12px;
                      font-variant-numeric:tabular-nums">{{ timeText }}</span>
       </div>
+      <!-- The soundtrack: no picture, just sound on the same global clock. -->
+      <audio ref="audio" preload="auto" style="display:none"
+             @loadedmetadata="onAudioMeta"></audio>
       <div v-if="!slotList.length"
            style="flex:1;display:flex;align-items:center;justify-content:center;
                   color:#55555e;font-size:13px">
@@ -81,6 +96,7 @@ export default {
 
   props: {
     slots:  { type: Array,  default: () => [] },  // [{label, mirror, segments}]
+    audio:  { type: Object, default: null },      // {segments:[...]} | null — soundtrack
     cursor: { type: Object, default: null },      // {t, seq} | null — external seek target
   },
 
@@ -88,6 +104,7 @@ export default {
     return {
       playing: false,
       loop: false,
+      muted: false,               // soundtrack mute toggle (toolbar button)
       t: 0,                       // the one global playhead time (seconds)
       timeText: '0.0s / 0.0s',
       overlays: [],               // per-slot placeholder text (null = show video)
@@ -98,10 +115,18 @@ export default {
 
   computed: {
     slotList() { return this.slots || []; },
-    // Playback runs until the longest track ends.
+    // The soundtrack's segments laid end to end — same shape as a video slot's.
+    audioLayout() {
+      const segs = (this.audio && this.audio.segments) || [];
+      return segs.length ? this.layoutOf({ segments: segs }) : [];
+    },
+    hasAudio() { return this.audioLayout.length > 0; },
+    // Playback runs until the longest track ends — picture or sound.
     maxEnd() {
       let m = 0;
       for (const s of this.slotList) m = Math.max(m, this.endOf(s));
+      const al = this.audioLayout;
+      if (al.length) m = Math.max(m, al[al.length - 1].end);
       return m;
     },
   },
@@ -122,6 +147,11 @@ export default {
       },
       immediate: true,
       deep: true,
+    },
+    audio() {
+      // Soundtrack-only change (slots untouched): re-apply so a new clip or a
+      // resized segment lands under the playhead right away.
+      this.applyAudio(true);
     },
     cursor(v) {
       if (!v || v.seq === undefined || v.seq <= this.lastCursorSeq) return;
@@ -256,6 +286,9 @@ export default {
         this._flipsJson = flipsJson;
         this.flips = flips;
       }
+      // The soundtrack follows the same clock — boundary swaps, drift
+      // correction and play/pause all happen here too.
+      this.applyAudio(hard);
     },
 
     onMeta(e) {
@@ -268,6 +301,67 @@ export default {
       // A boundary swap during playback lands here: start the new clip at the
       // offset the global clock expects.
       if (this.playing && v.paused) v.play().catch(() => {});
+    },
+
+    // ---- soundtrack ---------------------------------------------------------
+    // The audio track plays on one hidden <audio> element driven by the same
+    // global clock as the video slots: boundary src swaps, drift correction and
+    // play/pause all mirror applyAll's per-slot logic, minus any picture.
+    // Muting just flips the element's muted flag — its position stays in step
+    // with the clock either way, so unmuting is instant.
+    applyAudio(hard) {
+      const a = this.$refs.audio;
+      if (!a) return;
+      const segs = (this.audio && this.audio.segments) || [];
+      if (!segs.length) { this.blank(a); return; }
+      const target = this.targetFor({ segments: segs }, this.t);
+      if (target == null) {
+        // Past the soundtrack's end: silence (src kept, so resuming is instant).
+        a.pause();
+        return;
+      }
+      if (!target.url) { this.blank(a); return; }  // no clip yet — silence
+      if (a._curSrc !== target.url) {
+        // Boundary crossed (or a fresh clip): swap src and seek once the new
+        // file's metadata lands.
+        a.setAttribute('src', target.url);
+        a._curSrc = target.url;
+        a._pendingSeek = Math.max(0, Math.min(target.offset, target.duration));
+        a.load();
+      } else {
+        const want = Math.max(0, Math.min(target.offset, target.duration));
+        if (hard || Math.abs(a.currentTime - want) > SEEK_EPS) {
+          if (a.readyState >= 1) a.currentTime = want;
+          else a._pendingSeek = want;
+        }
+      }
+      if (this.playing) {
+        // Resume anything that should be running but isn't. Ended clips stay
+        // silent until the boundary swap replaces them (a clip can run short of
+        // its segment's duration).
+        if (a._curSrc === target.url && !a.ended && a.paused && a.readyState >= 1) {
+          a.play().catch(() => {});
+        }
+      } else {
+        a.pause();
+      }
+    },
+
+    onAudioMeta(e) {
+      // Same as onMeta for the video slots: land a pre-metadata seek, then
+      // resume if playback is running.
+      const a = e.target;
+      if (a._pendingSeek != null) {
+        try { a.currentTime = Math.min(a._pendingSeek, a.duration || Infinity); } catch (_) { /* not seekable yet */ }
+        a._pendingSeek = null;
+      }
+      if (this.playing && a.paused) a.play().catch(() => {});
+    },
+
+    toggleMute() {
+      this.muted = !this.muted;
+      const a = this.$refs.audio;
+      if (a) a.muted = this.muted;
     },
 
     // ---- playback ----------------------------------------------------------
@@ -321,6 +415,8 @@ export default {
       this.playing = false;
       if (this._raf) cancelAnimationFrame(this._raf);
       for (const v of this.$refs.videos || []) v.pause();
+      const a = this.$refs.audio;
+      if (a) a.pause();
       this.refreshTimeText();
       if (emitFinal && wasPlaying) this.$emit('tick', { t: round3(this.t) });
     },

@@ -282,6 +282,27 @@ def compositor_slots(plan: RenderPlan | None) -> list[dict]:
     return slots
 
 
+def audio_payload(plan: RenderPlan | None) -> dict | None:
+    """The compositor's soundtrack payload: the audio track's segments laid end
+    to end from t=0 — the same layout contract a video slot uses — each with its
+    clip URL and status. The widget plays them on a hidden <audio> element
+    synced to the preview clock (works in both live and rendered-composite
+    modes; the composite mp4 itself carries no sound). None when there's
+    nothing to hear, so the widget stays silent and hides its mute button."""
+    if not plan:
+        return None
+    track = plan.audio_track
+    if track is None or not track.segments:
+        return None
+    return {
+        'segments': [
+            {'id': s.id, 'duration': round(s.duration_seconds, 3),
+             'url': clip_url(s), 'status': s.status}
+            for s in track.segments
+        ],
+    }
+
+
 def rendered_composite_slots(plan: RenderPlan, key: str) -> list[dict]:
     """The compositor payload for the *rendered* composite: one full-width slot
     playing the assembled mp4 (renders/composite-<key>.mp4) as a single segment
@@ -375,7 +396,7 @@ def build_page() -> None:
         state = {
             'sel_track': None,  # selected track index, or None
             'sel_id': None,     # selected segment id on that track, or None
-            'comp_blob': None,  # last slot payload sent to the compositor (JSON)
+            'comp_blob': None,  # last slots+audio payload sent to the compositor (JSON)
             # Rendered-composite preview bookkeeping (see schedule_composite_render):
             # comp_wait is the pending {'key', 'since'} debounce timer,
             # comp_rendering guards against overlapping ffmpeg jobs, and
@@ -560,8 +581,9 @@ def build_page() -> None:
             return f'{span[0]:.1f}s → {span[1]:.1f}s · {seg.duration_seconds:.1f}s'
 
         def push_compositor(plan: RenderPlan | None) -> None:
-            """Send the compositor its slot payload — skipped when nothing in it
-            changed, so it is cheap enough to call from every refresh path.
+            """Send the compositor its slot + soundtrack payloads — skipped when
+            nothing in them changed, so it is cheap enough to call from every
+            refresh path.
 
             Prefers the rendered composite when a fresh one exists for this plan
             (its content key matches an mp4 in renders/); otherwise falls back to
@@ -579,10 +601,14 @@ def build_page() -> None:
             else:
                 slots = compositor_slots(plan)
                 mode = 'live'
-            blob = json.dumps(slots, sort_keys=True)
+            # The soundtrack rides along with the slots in one change check —
+            # audio edits (assign, resize, remove track) refresh it too.
+            audio = audio_payload(plan)
+            blob = json.dumps([slots, audio], sort_keys=True)
             if blob != state['comp_blob']:
                 state['comp_blob'] = blob
                 compositor.set_slots(slots)
+                compositor.set_audio(audio)
             badge = {'live': 'Live', 'rendering': 'Rendering…',
                      'rendered': 'Rendered'}[mode]
             if badge != state['badge_text']:

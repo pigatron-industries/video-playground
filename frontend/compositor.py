@@ -9,11 +9,17 @@ class Compositor(Element, component='compositor.js'):
     the widget owns playback — seeking, boundary src swaps, mirror flipping and
     the play/pause/loop toolbar are all client-side. The only event it emits is
     ``tick {t}`` while playing, which app.py forwards to the timeline so the
-    playhead follows along."""
+    playhead follows along.
+
+    The audio track rides along as a soundtrack payload (see app.audio_payload):
+    a hidden <audio> element plays its clips on the same global clock — no
+    picture slot, just sound synced to the preview."""
 
     def __init__(self) -> None:
         super().__init__()
         self._props['slots'] = []
+        # {segments:[...]} | None — the soundtrack payload (app.audio_payload).
+        self._props['audio'] = None
         # {t, seq}: seq makes every seek push distinct, so re-seeking to a time
         # the widget already sits at still lands (its internal clock may have
         # moved on via playback since).
@@ -31,6 +37,11 @@ class Compositor(Element, component='compositor.js'):
     def set_slots(self, slots) -> None:
         """Push a fresh slot payload — e.g. after a clip finished rendering."""
         self._props['slots'] = list(slots)
+        self.update()
+
+    def set_audio(self, audio) -> None:
+        """Push the soundtrack payload (app.audio_payload): None silences it."""
+        self._props['audio'] = audio
         self.update()
 
     def seek(self, t: float) -> None:
