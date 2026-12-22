@@ -25,9 +25,11 @@ def _clip(name: str) -> str:
     return f'/fake/project/clips/{name}.mp4'
 
 
-def _seg(seconds: float = 2.0, clip: str | None = 'a', status: str = 'done') -> Segment:
+def _seg(seconds: float = 2.0, clip: str | None = 'a', status: str = 'done',
+         mirror: bool = False) -> Segment:
     """A segment of the given length; 'done' ones carry a fake clip path."""
-    seg = Segment(duration_frames=int(round(seconds * DEFAULT_FPS)), status=status)
+    seg = Segment(duration_frames=int(round(seconds * DEFAULT_FPS)), status=status,
+                  mirror=mirror)
     if status == 'done':
         seg.output_path = _clip(clip or seg.id)
     return seg
@@ -134,10 +136,28 @@ def test_key_changes_with_segment_order() -> None:
 
 def test_strip_key_ignores_resolution_and_mirror() -> None:
     # Strips normalize to their clips' own size, so project resolution and the
-    # mirror flag must not invalidate a cached strip.
+    # slot-level mirror flag must not invalidate a cached strip.
     track = Track(segments=[_seg(clip='a'), _seg(clip='b')])
     other = Track(segments=[_seg(clip='a'), _seg(clip='b')])
     assert render_mod._track_strip_key(track) == render_mod._track_strip_key(other)
+
+
+def test_segment_mirror_changes_both_keys() -> None:
+    # The per-segment mirror flag is baked into the strip, so it must invalidate
+    # both the strip cache and the composite built from it.
+    base = _plan([_seg(clip='a'), _seg(clip='b')])
+    flipped = _plan([_seg(clip='a', mirror=True), _seg(clip='b')])
+
+    assert render_mod.composite_key(flipped) != render_mod.composite_key(base)
+    assert (render_mod._track_strip_key(flipped.tracks[0])
+            != render_mod._track_strip_key(base.tracks[0]))
+
+
+def test_segment_mirror_does_not_change_key_when_unchanged() -> None:
+    # Sanity: the flag is part of the key, but an untouched plan stays stable.
+    plan = _plan([_seg(clip='a', mirror=True)])
+    assert render_mod.composite_key(plan) == render_mod.composite_key(
+        plan.model_copy(deep=True))
 
 
 # --- geometry -----------------------------------------------------------------
@@ -242,6 +262,37 @@ def test_render_composite_mirror_flips_left_strip(tmp_path: Path, monkeypatch) -
     assert 'hflip' in chains['2:v']
     assert 'hflip' not in chains['0:v'] and 'hflip' not in chains['1:v']
     assert 'hstack=inputs=3[out]' in fc
+
+
+def test_render_composite_bakes_segment_mirror_into_strip(tmp_path: Path, monkeypatch) -> None:
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls)
+    plan = _plan([_seg(clip='m')], [_seg(clip='l1', mirror=True), _seg(clip='l2')])
+
+    render_mod.render_composite(plan, base_dir=tmp_path)
+    # The left track's strip renders first (it's the first slot); only its
+    # mirrored segment's chain carries hflip.
+    strip = calls[0]
+    chains = _filter_chains(strip[strip.index('-filter_complex') + 1])
+    assert 'hflip' in chains['0:v']
+    assert 'hflip' not in chains['1:v']
+
+
+def test_render_composite_mirror_right_keeps_slot_flip(tmp_path: Path, monkeypatch) -> None:
+    # A mirrored segment inside a mirror-right project: the strip bakes one flip
+    # and assembly adds the slot's — two flips cancel on the right while the
+    # left shows it flipped, so the right side stays a mirror image of the left.
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls)
+    plan = _plan([_seg(clip='m')], [_seg(clip='l', mirror=True)])
+    plan.tracks[1].mirror_right = True
+
+    render_mod.render_composite(plan, base_dir=tmp_path)
+    strip = calls[0]  # left track's strip (first slot)
+    assert 'hflip' in strip[strip.index('-filter_complex') + 1]
+    assembly = calls[-1]
+    chains = _filter_chains(assembly[assembly.index('-filter_complex') + 1])
+    assert 'hflip' in chains['2:v']  # the mirror slot still flips at assembly
 
 
 def test_render_composite_caches_strips_and_composite(tmp_path: Path, monkeypatch) -> None:

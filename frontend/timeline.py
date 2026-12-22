@@ -15,7 +15,7 @@ def timeline_height(visible_tracks: int) -> int:
 class Timeline(Element, component='timeline.js'):
     def __init__(self, *, tracks=None, segment_status=None, segment_prompts=None,
                  segment_thumbs=None, on_select=None, on_resize=None,
-                 on_reorder=None, on_seek=None):
+                 on_reorder=None, on_seek=None, on_clip_drop=None):
         super().__init__()
         # One row per track: {segments: [{id, duration}], hidden}. Hidden rows
         # (e.g. the right track while mirroring) stay in the list so the track
@@ -34,6 +34,8 @@ class Timeline(Element, component='timeline.js'):
             self.on('reorder', on_reorder)  # e.args = {'track': int, 'from': int, 'to': int}
         if on_seek:
             self.on('seek', on_seek)        # e.args = {'t': float} — ruler scrub
+        if on_clip_drop:
+            self.on('clipdrop', on_clip_drop)  # e.args = {'track': int, 'id': str, 'name': str}
 
     def load(self, tracks, statuses, prompts, thumbs=None):
         """Replace everything in one round trip."""

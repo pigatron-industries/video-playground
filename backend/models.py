@@ -34,6 +34,11 @@ class Segment(BaseModel):
     trim_in: float | None = None
     trim_out: float | None = None
     speed_factor: float | None = None
+    # When True, this segment's clip plays horizontally flipped (the Edit tab's
+    # Mirror switch). The live preview CSS-flips it; composite rendering bakes
+    # the flip into its track strip. A mirror-right slot flips on top of this,
+    # so it still shows the mirror image of what the left side displays.
+    mirror: bool = False
     status: Literal["empty", "queued", "rendering", "done", "error"] = "empty"
     # This segment's video clip — generated from frames or uploaded directly; a
     # content-addressed path in clips/. Every track's segments carry one.

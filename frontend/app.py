@@ -201,14 +201,15 @@ def compositor_slots(plan: RenderPlan | None) -> list[dict]:
     Main slot. With mirror-right on, the right slot is a flipped copy of the
     left track's clips instead of an independent third track (the timeline
     hides that row for the same reason). Each segment carries its clip URL
-    (null until rendered) and render status so the widget can show placeholders."""
+    (null until rendered), render status and per-segment mirror flag so the
+    widget can show placeholders and flip individual clips."""
     if not plan or not plan.tracks:
         return []
 
     def seg_list(track: Track) -> list[dict]:
         return [
             {'id': s.id, 'duration': round(s.duration_seconds, 3),
-             'url': clip_url(s), 'status': s.status}
+             'url': clip_url(s), 'status': s.status, 'mirror': bool(s.mirror)}
             for s in track.segments
         ]
 
@@ -384,6 +385,7 @@ def build_page() -> None:
                                 on_generate=lambda: generate_selected_segment(),
                                 on_history_select=lambda path: on_history_select(path),
                                 on_media_drop=lambda: handle_media_drop(),
+                                on_mirror_toggle=lambda value: handle_segment_mirror(value),
                             )
 
                         with ui.tab_panel(project_tab):
@@ -640,6 +642,7 @@ def build_page() -> None:
                 'end_image_url': _image_url(_image_name(seg.end_image_path)),
                 # Load tab: preview of the segment's current clip, if it has one.
                 'clip_url': clip_url(seg),
+                'mirror': bool(seg.mirror),
                 'status_text': f'Status: {seg.status}{err}',
                 'generate_busy': seg.status in ('queued', 'rendering'),
                 'history_options': history_opts,
@@ -765,6 +768,33 @@ def build_page() -> None:
             cursor, and scrubbing shouldn't steal focus from what's edited."""
             compositor.seek(float(e.args['t']))
 
+        def on_clip_drop(e) -> None:
+            """A clip dragged from the Media tab onto a timeline block: point that
+            segment at the already-stored file (no re-upload; the previous take
+            moves to history like any other assignment), then select it so the
+            sidebar, thumbnail and preview all follow."""
+            if not is_open():
+                ui.notify('Open a project folder before adding clips.', type='warning')
+                return
+            args = e.args or {}
+            seg = find_segment(args.get('id'))
+            if seg is None:
+                return  # stale id — the segment went away mid-drag
+            name = Path(str(args.get('name', ''))).name  # basename only — no traversal
+            clip_path = active_folder() / 'clips' / name
+            if not name or not clip_path.is_file():
+                ui.notify('That clip is no longer in the project.', type='negative')
+                return
+            # A queued/in-flight render would overwrite the assignment when it lands.
+            if seg.status in ('queued', 'rendering'):
+                ui.notify('Wait for this segment to finish rendering first.', type='warning')
+                return
+            assign_clip(seg, str(clip_path))
+            save_plan(load_plan())
+            push_compositor(load_plan())  # the reused clip shows in the preview at once
+            select(int(args.get('track', 0)), seg.id)
+            ui.notify("Reused as this segment's clip.", type='positive')
+
         def on_tick(e) -> None:
             """Playback position reported by the compositor while it plays —
             keep the timeline playhead in step with it."""
@@ -774,6 +804,7 @@ def build_page() -> None:
         timeline.on('resize', on_resize)
         timeline.on('reorder', on_reorder)
         timeline.on('seek', on_seek)
+        timeline.on('clipdrop', on_clip_drop)
         compositor.on('tick', on_tick)
 
         # ------------------------------------------------------------------
@@ -858,6 +889,20 @@ def build_page() -> None:
             plan = load_plan()
             save_plan(plan)
             timeline.set_segment_prompts(prompts_payload(plan))
+
+        def handle_segment_mirror(value: bool) -> None:
+            """Flip the selected segment's video horizontally (Edit tab switch).
+
+            The live preview updates at once; a rendered composite re-renders
+            because each segment's mirror flag is part of its content key. With
+            mirror-right on, the right slot stays a mirror image of the left —
+            its slot-level flip composes with this per-segment one."""
+            seg = current_segment()
+            if seg is None or bool(seg.mirror) == bool(value):
+                return  # no selection, or the switch echo from set_segment()
+            seg.mirror = bool(value)
+            save_plan(load_plan())
+            push_compositor(load_plan())
 
         def on_history_select(path) -> None:
             """Make an earlier take of the selected segment its current clip —

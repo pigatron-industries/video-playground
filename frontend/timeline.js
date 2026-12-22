@@ -11,10 +11,10 @@
 // time in seconds (or null to hide it) — dragging the ruler band moves it
 // locally and emits 'seek' (throttled while dragging, always on release).
 // Events out: 'select' ({track, id}), 'resize' ({track, id, duration}),
-// 'reorder' ({track, from, to}), 'seek' ({t}). Continuous mousemove while
-// dragging stays local to the widget; only settled actions (mouseup after a
-// drag, clicking) emit events — seeks are the exception, streamed so the
-// compositor preview can follow the scrub.
+// 'reorder' ({track, from, to}), 'seek' ({t}), 'clipdrop' ({track, id, name}).
+// Continuous mousemove while dragging stays local to the widget; only settled
+// actions (mouseup after a drag, clicking) emit events — seeks are the
+// exception, streamed so the compositor preview can follow the scrub.
 
 const PPS = 40;
 const LEFT = 56;         // gutter width — room for the track labels
@@ -52,7 +52,8 @@ export default {
                 display:flex;align-items:center;background:#1a1a1e;box-sizing:border-box">
       <canvas ref="canvas"
               style="display:block;flex-shrink:0;cursor:default"
-              @mousedown="onDown" @mousemove="onMove" @click="onClick"></canvas>
+              @mousedown="onDown" @mousemove="onMove" @click="onClick"
+              @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop"></canvas>
     </div>
   `,
 
@@ -93,6 +94,9 @@ export default {
       scrubbing: false,
       scrubT: null,
       lastSeekEmit: 0,
+      // Media-tab clip drop: {track, id} of the block currently highlighted as
+      // a drop target while a dragged clip hovers it (null when not hovering).
+      clipDrop: null,
     };
   },
 
@@ -141,6 +145,13 @@ export default {
   mounted() {
     this.ctx = this.$refs.canvas.getContext('2d');
     window.addEventListener('mouseup', this.onUp);
+    // dragend fires on the drag *source* and doesn't bubble — a capture-phase
+    // document listener catches it so a cancelled (or elsewhere-dropped) drag
+    // still clears the timeline's drop highlight.
+    this._onDragEnd = () => {
+      if (this.clipDrop) { this.clipDrop = null; this.draw(); }
+    };
+    document.addEventListener('dragend', this._onDragEnd, true);
     this._ro = new ResizeObserver(() => this.resize());
     this._ro.observe(this.$refs.wrap);
     this.resize();
@@ -148,6 +159,7 @@ export default {
 
   beforeUnmount() {
     window.removeEventListener('mouseup', this.onUp);
+    document.removeEventListener('dragend', this._onDragEnd, true);
     if (this._ro) this._ro.disconnect();
     this.disposeThumbs();
   },
@@ -414,6 +426,16 @@ export default {
           ctx.arc(x1 + w - 8, top + 8, 3, 0, Math.PI * 2);
           ctx.fill();
         }
+
+        // Dashed cyan outline while a Media-tab clip is dragged over this block
+        // (matches the .media-drop-active highlight used by the Load tab).
+        if (this.clipDrop && this.clipDrop.id === s.id) {
+          this.roundRect(x1, top, w, SEG_H, 6);
+          ctx.setLineDash([5, 4]);
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = '#4dd0e1';
+          ctx.stroke();
+        }
         ctx.restore();
       }
 
@@ -548,6 +570,54 @@ export default {
     emitSelect(track, id) { this.$emit('select', { track, id }); },
     emitResize(track, id, duration) { this.$emit('resize', { track, id, duration }); },
     emitReorder(track, from, to) { this.$emit('reorder', { track, from, to }); },
+    emitClipDrop(track, id, name) { this.$emit('clipdrop', { track, id, name }); },
+
+    // ---- Media-tab clip drops ----------------------------------------------
+    // Video rows in the Media tab are HTML5 drag sources carrying a small JSON
+    // payload ({kind, name}) as text/plain (see media_tab._clip_drag_js). While
+    // one is dragged over a block, that block gets a dashed highlight; dropping
+    // emits 'clipdrop' and Python assigns the stored clip to the segment. OS
+    // file drags carry a "Files" type and are left alone — they keep their
+    // default browser behavior here.
+
+    isMediaDrag(e) {
+      const types = Array.from((e.dataTransfer && e.dataTransfer.types) || []);
+      return !types.includes('Files') && types.includes('text/plain');
+    },
+
+    onDragOver(e) {
+      if (!this.isMediaDrag(e)) return;  // file drags belong to the browser
+      const { x, y } = this.pos(e);
+      const seg = this.findSegAt(x, y);
+      if (!seg) {
+        if (this.clipDrop) { this.clipDrop = null; this.draw(); }
+        return;  // not over a block: don't claim the drag — no drop here
+      }
+      e.preventDefault();  // allow dropping on this block
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+      if (!this.clipDrop || this.clipDrop.id !== seg.id) {
+        this.clipDrop = { track: seg.track, id: seg.id };
+        this.draw();
+      }
+    },
+
+    onDragLeave() {
+      if (this.clipDrop) { this.clipDrop = null; this.draw(); }
+    },
+
+    onDrop(e) {
+      const target = this.clipDrop;
+      this.clipDrop = null;
+      this.draw();
+      if (!this.isMediaDrag(e)) return;  // file drags belong to the browser
+      e.preventDefault();
+      let data = null;
+      try {
+        data = JSON.parse(e.dataTransfer.getData('text/plain'));
+      } catch (_) { /* not our payload — ignore */ }
+      if (!data || data.kind !== 'video' || !data.name || !target) return;
+      this.emitClipDrop(target.track, target.id, String(data.name));
+    },
 
     // Scrub seeks stream to Python (throttled while dragging) so the
     // compositor preview follows the playhead; `force` bypasses the throttle.

@@ -2,9 +2,10 @@
 // `Element, component='compositor.js'`).
 //
 // Python owns the plan; this widget owns playback. Props in: slots ([{label,
-// mirror, segments:[{id, duration, url, status}]})] — one slot per visible
-// track in display order (left / main / right thirds), each segment carrying
-// its clip URL (null until rendered) and render status; cursor is an external
+// mirror, segments:[{id, duration, url, status, mirror}]})] — one slot per
+// visible track in display order (left / main / right thirds), each segment
+// carrying its clip URL (null until rendered), render status and per-segment
+// mirror flag; cursor is an external
 // seek target {t, seq} — seq makes every push distinct so re-seeking to the
 // same time still lands. Events out: 'tick' ({t}) while playing, so app.py can
 // drive the timeline playhead.
@@ -13,8 +14,10 @@
 // maps directly onto every slot: find the segment whose span contains t and
 // show that clip seeked to t - start. Scrubbing is instant — nothing is
 // pre-rendered; crossing a segment boundary just swaps src. A track past its
-// last segment freezes on its final frame; mirror slots render the same clips
-// CSS-flipped.
+// last segment freezes on its final frame. Flipping composes slot-level and
+// per-segment mirror flags with XOR (two flips cancel): a mirrored segment in
+// a mirror-right slot shows unflipped there while the left shows it flipped,
+// so the right side stays a mirror image of the left.
 //
 // During playback each slot's element plays natively (video.play()) on its own
 // decoder — the rAF clock only advances the playhead and corrects: it swaps src
@@ -59,7 +62,7 @@ export default {
           <video ref="videos" muted playsinline preload="auto"
                  @loadedmetadata="onMeta"
                  :style="{width:'100%',height:'100%',objectFit:'contain',
-                          transform: slot.mirror ? 'scaleX(-1)' : 'none'}"></video>
+                          transform: flips[i] ? 'scaleX(-1)' : 'none'}"></video>
           <div v-if="overlays[i]"
                style="position:absolute;inset:0;display:flex;align-items:center;
                       justify-content:center;color:#8b8b95;font-size:12px;text-align:center;
@@ -88,6 +91,7 @@ export default {
       t: 0,                       // the one global playhead time (seconds)
       timeText: '0.0s / 0.0s',
       overlays: [],               // per-slot placeholder text (null = show video)
+      flips: [],                  // per-slot horizontal-flip state (XOR of slot + segment mirror)
       lastCursorSeq: -1,          // highest cursor.seq already applied
     };
   },
@@ -179,16 +183,25 @@ export default {
     applyAll(hard) {
       const vids = this.$refs.videos || [];
       const overlays = [];
+      const flips = [];
       this.slotList.forEach((slot, i) => {
         const v = vids[i];
-        if (!v) { overlays.push(null); return; }
+        if (!v) { overlays.push(null); flips.push(false); return; }
         const segs = slot.segments || [];
         if (!segs.length) {
           this.blank(v);
           overlays.push('No segments');
+          flips.push(Boolean(slot.mirror));
           return;
         }
         const target = this.targetFor(slot, this.t);
+        // Effective flip: the slot's mirror flag composed with the shown
+        // segment's own mirror flag (XOR — two flips cancel). A mirrored
+        // segment in a mirror-right slot therefore shows unflipped there and
+        // flipped on the left, keeping the right side a mirror image of the
+        // left. Past the track's end the frozen last frame decides.
+        const shown = target || segs[segs.length - 1];
+        flips.push(Boolean(slot.mirror) !== Boolean(shown && shown.mirror));
         if (target == null) {
           // Past this track's end: freeze on the last frame when it was showing
           // something, otherwise stay blank.
@@ -231,12 +244,17 @@ export default {
           v.pause();
         }
       });
-      // Only replace the overlay array when its text actually changed — this
+      // Only replace the overlay/flip arrays when they actually changed — this
       // runs every animation frame during playback.
       const nextJson = JSON.stringify(overlays);
       if (nextJson !== this._overlayJson) {
         this._overlayJson = nextJson;
         this.overlays = overlays;
+      }
+      const flipsJson = JSON.stringify(flips);
+      if (flipsJson !== this._flipsJson) {
+        this._flipsJson = flipsJson;
+        this.flips = flips;
       }
     },
 

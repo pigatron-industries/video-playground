@@ -12,8 +12,9 @@ short timer that keeps this panel live stays cheap while idle without app.py
 tracking any signature state.
 
 Video rows are drag sources: dragging one onto a Load-tab uploader (see
-SegmentTab's drop zones) reuses the already-stored clip for a segment instead
-of uploading it again — the drag carries the filename as a JSON payload.
+SegmentTab's drop zones) or straight onto a timeline block reuses the
+already-stored clip for that segment instead of uploading it again — the drag
+carries the filename as a JSON payload.
 """
 
 import json
@@ -117,7 +118,8 @@ class MediaTab:
 
                 if kind == 'video':
                     # Make the row a drag source for the Load tab's uploaders
-                    # (SegmentTab's drop zones); the grab cursor hints at it.
+                    # (SegmentTab's drop zones) and timeline blocks; the grab
+                    # cursor hints at it.
                     row.props('draggable')
                     row.on('dragstart', js_handler=_clip_drag_js(item['name']))
                     row.style('cursor: grab')

@@ -93,6 +93,7 @@ class SegmentTab:
         on_history_select=None,
         on_duration_change=None,
         on_media_drop=None,
+        on_mirror_toggle=None,
     ) -> None:
         self._on_prompt_change_cb = on_prompt_change
         self._on_frame_upload_cb = on_frame_upload
@@ -104,6 +105,7 @@ class SegmentTab:
         self._on_history_select_cb = on_history_select
         self._on_duration_change_cb = on_duration_change
         self._on_media_drop_cb = on_media_drop
+        self._on_mirror_toggle_cb = on_mirror_toggle
         self._fps = 24.0
 
         with ui.column().classes('gap-2 w-full').style(
@@ -233,9 +235,15 @@ class SegmentTab:
 
                     # ---- Edit tab: rendering / editing info ---------------
                     with ui.tab_panel(edit_tab):
-                        # Toolbar (reserved for edit-tab actions).
+                        # Toolbar: per-segment edit actions. Mirror flips this
+                        # segment's video horizontally (preview + composite);
+                        # a mirror-right slot still shows its mirror image.
                         with ui.row().classes('items-center w-full no-wrap').style('gap: 4px'):
-                            pass
+                            self.mirror_switch = ui.switch(
+                                'Mirror',
+                                value=False,
+                                on_change=self._emit_mirror_toggle,
+                            )
 
                         # Earlier takes of this segment (content-addressed, newest first) —
                         # pick one to preview it.
@@ -348,23 +356,31 @@ class SegmentTab:
         if self._on_duration_change_cb is not None and e.value is not None:
             self._on_duration_change_cb(e.value)
 
+    def _emit_mirror_toggle(self, e) -> None:
+        # Setting mirror_switch.value fires this too; app.py no-ops when the
+        # stored flag already matches, so loading a selection is safe.
+        if self._on_mirror_toggle_cb is not None:
+            self._on_mirror_toggle_cb(bool(e.value))
+
     # -- public API -------------------------------------------------------
     @staticmethod
     def _set_thumb(img, url: str | None) -> None:
         img.source = url
         img.visible = bool(url)
 
-    def _set_clip_preview(self, url: str | None) -> None:
+    def _set_clip_preview(self, url: str | None, mirror: bool = False) -> None:
         """Show the segment's current clip above the Load-tab uploader.
 
         preload="metadata" makes the browser fetch just enough to paint the
         first frame as a thumbnail — no full clip download (same trick as the
         Media tab's video rows). Empty content when there's no clip, so a stale
-        preview can't linger (and stop loading) after switching segments."""
+        preview can't linger (and stop loading) after switching segments. A
+        mirrored segment previews flipped, like everywhere else."""
         if url:
+            flip = 'transform:scaleX(-1);' if mirror else ''
             self.clip_preview.content = (
                 f'<video src="{url}" preload="metadata" muted playsinline '
-                f'style="width:100%; height:140px; object-fit:contain; '
+                f'style="width:100%; height:140px; object-fit:contain; {flip}'
                 f'background:#1a1a1e; border:1px solid #34343c"></video>'
             )
         else:
@@ -377,7 +393,7 @@ class SegmentTab:
         Expected keys (all optional): ``prompt``,
         ``start_image_url``, ``end_image_url``, ``clip_url``, ``status_text``,
         ``generate_busy``, ``history_options`` ({path: label}),
-        ``show_start_copy``, ``show_end_copy``, ``duration``.
+        ``show_start_copy``, ``show_end_copy``, ``duration``, ``mirror``.
         """
         self.panel.visible = True
 
@@ -392,8 +408,11 @@ class SegmentTab:
         end_url = view.get('end_image_url')
         self._set_thumb(self.start_thumb, start_url)
         self._set_thumb(self.end_thumb, end_url)
-        # The Load tab's preview shows the segment's current clip (if any).
-        self._set_clip_preview(view.get('clip_url'))
+        # The Load tab's preview shows the segment's current clip (if any),
+        # flipped when the segment is mirrored. Setting mirror_switch.value
+        # fires on_value_change; app.py no-ops when it already matches.
+        self._set_clip_preview(view.get('clip_url'), bool(view.get('mirror')))
+        self.mirror_switch.value = bool(view.get('mirror'))
         # Corner delete buttons only make sense when a frame is set; the copy
         # buttons only when there is something to copy.
         self.start_delete.visible = bool(start_url)

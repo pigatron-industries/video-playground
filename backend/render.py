@@ -302,16 +302,17 @@ def composite_key(plan: RenderPlan | None) -> str | None:
 
     Built from what actually changes the rendered pixels: each visible slot's
     source track (clip file names — clips are content-addressed, so a name is a
-    content identity — plus trimmed durations), the mirror flag and the project
-    resolution. Returns None when the plan isn't renderable yet (see
-    :func:`composite_layout`)."""
+    content identity — plus trimmed durations and per-segment mirror flags),
+    the slot mirror flag and the project resolution. Returns None when the plan
+    isn't renderable yet (see :func:`composite_layout`)."""
     layout = composite_layout(plan)
     if not layout:
         return None
     material = {
         "slots": [
             {"track": s["track"], "mirror": s["mirror"],
-             "segs": [[Path(seg.output_path).name, round(seg.duration_seconds, 3)]
+             "segs": [[Path(seg.output_path).name, round(seg.duration_seconds, 3),
+                       bool(seg.mirror)]
                       for seg in plan.tracks[s["track"]].segments]}
             for s in layout
         ],
@@ -330,12 +331,13 @@ def composite_path(key: str, base_dir: Path | None = None) -> Path:
 
 
 def _track_strip_key(track: Track) -> str:
-    """Content key for one track's concat strip — clip identities + durations.
+    """Content key for one track's concat strip — clip identities, durations and
+    per-segment mirror flags (the flip is baked into the strip itself).
 
-    Deliberately excludes the project resolution and the mirror flag: strips
-    normalize to their clips' own largest size, so changing those reuses the
-    existing strips instead of re-rendering them."""
-    material = [[Path(s.output_path).name, round(s.duration_seconds, 3)]
+    Deliberately excludes the project resolution and the slot-level mirror flag:
+    strips normalize to their clips' own largest size, so changing those reuses
+    the existing strips instead of re-rendering them."""
+    material = [[Path(s.output_path).name, round(s.duration_seconds, 3), bool(s.mirror)]
                 for s in track.segments]
     return hashlib.sha256(json.dumps(material).encode("utf-8")).hexdigest()[:16]
 
@@ -347,7 +349,8 @@ def render_track_strip(track: Track, out_path: Path) -> Path:
     Every input is normalized the same way before concatenation (trim → reset
     timestamps → fixed frame rate → letterbox to the largest size seen on this
     track), because ffmpeg's concat filter needs uniform inputs — uploaded and
-    generated clips can differ in size, frame rate or length."""
+    generated clips can differ in size, frame rate or length. Mirrored segments
+    get their hflip baked in here."""
     clips = [s.output_path for s in track.segments]
     durs = [round(s.duration_seconds, 3) for s in track.segments]
 
@@ -358,12 +361,16 @@ def render_track_strip(track: Track, out_path: Path) -> Path:
 
     parts = []
     labels = []
-    for i, (clip, dur) in enumerate(zip(clips, durs)):
+    for i, (seg, dur) in enumerate(zip(track.segments, durs)):
+        # Per-segment mirror is baked here (the Edit tab's switch): a mirrored
+        # segment inside a mirror-right slot gets flipped again during assembly,
+        # so the two flips cancel and it stays a mirror image of the left side.
+        flip = ",hflip" if seg.mirror else ""
         parts.append(
             f"[{i}:v]trim=duration={dur},setpts=PTS-STARTPTS,"
             f"fps={DEFAULT_FPS:g},"
             f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v{i}]")
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1{flip},format=yuv420p[v{i}]")
         labels.append(f"[v{i}]")
     parts.append("".join(labels) + f"concat=n={len(clips)}:v=1:a=0[out]")
 
