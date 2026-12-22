@@ -22,6 +22,7 @@ import asyncio
 import json
 import shutil
 import tempfile
+import time
 from pathlib import Path
 
 from nicegui import run, ui
@@ -37,7 +38,12 @@ from backend.plan_ops import (
     resize_segment,
 )
 from backend.queue import render_queue
-from backend.render import concat_segments
+from backend.render import (
+    composite_key,
+    composite_path,
+    concat_segments,
+    render_composite,
+)
 from backend.storage import (
     active_folder,
     load_plan,
@@ -78,6 +84,14 @@ TRACK_OPTIONS = {
     2: 'Main + Left',
     3: 'Main + Left + Right',
 }
+
+# Rendered-composite preview: once the plan has carried a renderable content key
+# for this long without changing, ffmpeg renders the composited timeline to an
+# mp4 (backend/render.py). The preview auto-switches to it when a fresh one
+# exists and falls back to live slots while it's missing or rendering.
+COMPOSITE_DEBOUNCE_S = 1.5
+# Backoff after a failed composite render, so a bad clip can't spin ffmpeg in a loop.
+COMPOSITE_RETRY_AFTER_S = 15.0
 
 
 def set_track_count(plan: RenderPlan, count: int) -> str | None:
@@ -206,6 +220,19 @@ def compositor_slots(plan: RenderPlan | None) -> list[dict]:
     return slots
 
 
+def rendered_composite_slots(plan: RenderPlan, key: str) -> list[dict]:
+    """The compositor payload for the *rendered* composite: one full-width slot
+    playing the assembled mp4 (renders/composite-<key>.mp4) as a single segment
+    spanning the whole timeline. The widget's seek/boundary logic degenerates to
+    a plain scrub of that file — same playhead contract as live slots."""
+    name = f'composite-{key}.mp4'
+    return [{
+        'label': 'Composite', 'mirror': False,
+        'segments': [{'id': name, 'duration': round(plan.duration, 3),
+                      'url': f'/api/projects/renders/{name}', 'status': 'done'}],
+    }]
+
+
 def selection_target(ordered_ids: list[str], current_id: str | None, direction: int) -> str | None:
     """Which segment an arrow-key press should select.
 
@@ -287,6 +314,14 @@ def build_page() -> None:
             'sel_track': None,  # selected track index, or None
             'sel_id': None,     # selected segment id on that track, or None
             'comp_blob': None,  # last slot payload sent to the compositor (JSON)
+            # Rendered-composite preview bookkeeping (see schedule_composite_render):
+            # comp_wait is the pending {'key', 'since'} debounce timer,
+            # comp_rendering guards against overlapping ffmpeg jobs, and
+            # comp_retry_after backs off failures so a bad clip can't spin.
+            'comp_wait': None,
+            'comp_rendering': False,
+            'comp_retry_after': 0.0,
+            'badge_text': None,  # last mode badge text pushed (dedupe)
         }
 
         def is_open() -> bool:
@@ -367,7 +402,15 @@ def build_page() -> None:
                     with ui.tab_panels(preview_tabs, value=preview_tab).style(
                         'flex: 1 1 auto; min-height: 0;'
                     ).classes('w-full'):
-                        with ui.tab_panel(preview_tab):
+                        with ui.tab_panel(preview_tab).style('position: relative'):
+                            # Small mode badge over the preview's corner: which of
+                            # the three preview modes is showing — live slots, a
+                            # render in flight, or the rendered composite.
+                            comp_badge = ui.label('').classes('text-caption text-grey').style(
+                                'position:absolute; bottom:10px; right:12px; z-index:5;'
+                                'background:rgba(26,26,30,0.78); padding:1px 8px;'
+                                'border-radius:8px; pointer-events:none'
+                            )
                             # Sized like the timeline widget: the panel is a
                             # flex box, so the component fills it explicitly.
                             compositor = Compositor().style(
@@ -454,13 +497,75 @@ def build_page() -> None:
 
         def push_compositor(plan: RenderPlan | None) -> None:
             """Send the compositor its slot payload — skipped when nothing in it
-            changed, so it is cheap enough to call from every refresh path."""
-            slots = compositor_slots(plan)
+            changed, so it is cheap enough to call from every refresh path.
+
+            Prefers the rendered composite when a fresh one exists for this plan
+            (its content key matches an mp4 in renders/); otherwise falls back to
+            live per-track slots. The corner badge names whichever mode shows."""
+            if plan is not None and is_open():
+                key = composite_key(plan)
+                if key is not None and composite_path(key).exists():
+                    slots = rendered_composite_slots(plan, key)
+                    mode = 'rendered'
+                else:
+                    slots = compositor_slots(plan)
+                    mode = ('rendering'
+                            if state['comp_rendering'] or state['comp_wait']
+                            else 'live')
+            else:
+                slots = compositor_slots(plan)
+                mode = 'live'
             blob = json.dumps(slots, sort_keys=True)
-            if blob == state['comp_blob']:
+            if blob != state['comp_blob']:
+                state['comp_blob'] = blob
+                compositor.set_slots(slots)
+            badge = {'live': 'Live', 'rendering': 'Rendering…',
+                     'rendered': 'Rendered'}[mode]
+            if badge != state['badge_text']:
+                state['badge_text'] = badge
+                comp_badge.text = badge
+
+        def schedule_composite_render(plan: RenderPlan | None) -> None:
+            """Debounced auto-render of the composited preview.
+
+            Called from the live-refresh timer: once the plan has carried a
+            renderable content key for ~COMPOSITE_DEBOUNCE_S without changing, an
+            ffmpeg job is spawned in the background (live slots keep showing until
+            its mp4 lands). Any edit changes the key and restarts the settle
+            timer; failures back off so a bad clip can't spin ffmpeg."""
+            if not is_open() or state['comp_rendering']:
                 return
-            state['comp_blob'] = blob
-            compositor.set_slots(slots)
+            key = composite_key(plan) if plan is not None else None
+            if key is None or composite_path(key).exists():
+                state['comp_wait'] = None
+                return
+            now = time.monotonic()
+            wait = state['comp_wait']
+            if wait is None or wait['key'] != key:
+                # First sighting, or the plan changed — restart the settle timer.
+                state['comp_wait'] = {'key': key, 'since': now}
+                return
+            if (now - wait['since'] < COMPOSITE_DEBOUNCE_S
+                    or now < state['comp_retry_after']):
+                return
+            state['comp_wait'] = None
+            # Snapshot plan + folder: the job runs on a worker thread while edits
+            # keep mutating the shared plan, and switching projects must not
+            # redirect its output.
+            asyncio.create_task(
+                _render_composite_job(plan.model_copy(deep=True), active_folder()))
+
+        async def _render_composite_job(plan: RenderPlan, base: Path | None) -> None:
+            """Run one composite render off the event loop; failures are logged
+            (the live preview keeps working) and retried after a backoff."""
+            state['comp_rendering'] = True
+            try:
+                await run.io_bound(render_composite, plan, base)
+            except Exception as exc:  # noqa: BLE001 — one bad composite must not break the page
+                print(f'composite preview render failed: {exc}')
+                state['comp_retry_after'] = time.monotonic() + COMPOSITE_RETRY_AFTER_S
+            finally:
+                state['comp_rendering'] = False
 
         def push_timeline(plan: RenderPlan) -> None:
             """Python-initiated change: send the whole layout to the widget."""
@@ -1119,13 +1224,16 @@ def build_page() -> None:
             ui.notify(f'Opened project: {folder}', type='positive')
 
         # Keep the Render Queue and Media tabs live (each widget only rebuilds
-        # when its list actually changes, so this is cheap while idle), and give
-        # the compositor the same treatment — it dedupes on the payload, so a
-        # render finishing in the background shows up here without any handler.
+        # when its list actually changes, so this is cheap while idle), give the
+        # compositor the same treatment — it dedupes on the payload, so a render
+        # finishing in the background shows up here without any handler — and run
+        # the debounced composite-preview scheduler (see schedule_composite_render).
         def refresh_live_panels() -> None:
             refresh_queue_panel()
             refresh_media_panel()
-            push_compositor(load_plan() if is_open() else None)
+            plan = load_plan() if is_open() else None
+            schedule_composite_render(plan)
+            push_compositor(plan)
 
         ui.timer(0.5, refresh_live_panels)
 

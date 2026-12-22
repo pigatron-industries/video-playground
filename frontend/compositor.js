@@ -15,8 +15,13 @@
 // pre-rendered; crossing a segment boundary just swaps src. A track past its
 // last segment freezes on its final frame; mirror slots render the same clips
 // CSS-flipped.
+//
+// During playback each slot's element plays natively (video.play()) on its own
+// decoder — the rAF clock only advances the playhead and corrects: it swaps src
+// at segment boundaries and re-seeks an element that has drifted more than
+// SEEK_EPS, so steady-state playback involves no per-frame seeking.
 
-const SEEK_EPS = 0.3;      // ignore sub-0.3s drift when re-seeking mid-playback
+const SEEK_EPS = 0.5;      // native playback only re-seeks past this much drift
 const TICK_MS = 200;       // playhead-follow emit interval while playing
 const TIME_TEXT_MS = 100;  // toolbar time readout refresh interval
 
@@ -213,7 +218,18 @@ export default {
             else v._pendingSeek = want;
           }
         }
-        if (!this.playing) v.pause();
+        if (this.playing) {
+          // Native playback: resume anything that should be running but isn't.
+          // Freshly swapped srcs are handled by onMeta instead — playing an
+          // unloaded element would flash frame 0 before the pending seek lands.
+          // Ended clips stay frozen until the boundary swap replaces them (a
+          // clip can run a frame short of its segment's duration).
+          if (v._curSrc === target.url && !v.ended && v.paused && v.readyState >= 1) {
+            v.play().catch(() => {});
+          }
+        } else {
+          v.pause();
+        }
       });
       // Only replace the overlay array when its text actually changed — this
       // runs every animation frame during playback.
@@ -231,6 +247,9 @@ export default {
         try { v.currentTime = Math.min(v._pendingSeek, v.duration || Infinity); } catch (_) { /* not seekable yet */ }
         v._pendingSeek = null;
       }
+      // A boundary swap during playback lands here: start the new clip at the
+      // offset the global clock expects.
+      if (this.playing && v.paused) v.play().catch(() => {});
     },
 
     // ---- playback ----------------------------------------------------------
@@ -244,6 +263,9 @@ export default {
       this.playing = true;
       this._lastFrame = performance.now();
       this._lastTick = 0;
+      // Start/resume every slot's element now rather than waiting for the first
+      // animation frame (applyAll plays anything that should be running).
+      this.applyAll(false);
       this._raf = requestAnimationFrame(this._frame);
     },
 
@@ -262,7 +284,9 @@ export default {
           return;
         }
       }
-      this.applyAll(false);  // drift-tolerant seek + boundary src swaps
+      // Elements play natively; this only swaps src at segment boundaries,
+      // corrects elements that drifted past SEEK_EPS, and resumes paused ones.
+      this.applyAll(false);
       if (now - (this._lastText || 0) > TIME_TEXT_MS) {
         this.refreshTimeText();
         this._lastText = now;

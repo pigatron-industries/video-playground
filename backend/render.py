@@ -1,8 +1,12 @@
+import hashlib
 import json
+import os
 import subprocess
+import threading
+import uuid
 from pathlib import Path
 
-from backend.models import RenderPlan, Segment
+from backend.models import DEFAULT_FPS, RenderPlan, Segment, Track
 from backend.storage import project_dir
 
 
@@ -95,6 +99,28 @@ def probe_video_size(video_path: Path | str) -> tuple[int, int] | None:
     return int(width), int(height)
 
 
+def probe_duration(video_path: Path | str) -> float | None:
+    """Probe a video's duration in seconds with ffprobe.
+
+    Best-effort like the other probes here: returns None (rather than raising)
+    if ffprobe is missing, the file can't be read, or no duration field is
+    present."""
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "json", str(video_path)],
+            check=True, capture_output=True, text=True, timeout=30,
+        )
+        data = json.loads(out.stdout)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired,
+            FileNotFoundError, json.JSONDecodeError):
+        return None
+    try:
+        return float(data["format"]["duration"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def concat_segments(plan: RenderPlan) -> Path:
     clips_dir = project_dir() / "clips"
     concat_list = clips_dir / "concat.txt"
@@ -131,3 +157,335 @@ def concat_segments(plan: RenderPlan) -> Path:
         check=True, capture_output=True,
     )
     return final_path
+
+
+# ---------------------------------------------------------------------------
+# Composited preview rendering
+#
+# The live compositor widget (frontend/compositor.js) plays each track's clips
+# directly in the browser. This is the pre-rendered version of the same thing:
+# per-track concat strips (content-addressed, so unchanged tracks are reused)
+# assembled by one ffmpeg pass into side-by-side cells — thirds for three
+# tracks, halves for two, full frame for one — with mirror-right slots flipped
+# and shorter tracks frozen onto their last frame. The result is cached under
+# renders/ keyed by the plan's content (clip identities + durations + layout),
+# so "the file exists" means "it's fresh". The final export can reuse this same
+# assembly pass with different encoding settings.
+# ---------------------------------------------------------------------------
+
+# Preview encodings: fast to produce, keyframes about every second so scrubbing
+# lands quickly. Strips are intermediates the assembly pass re-encodes anyway —
+# kept at a higher quality so the two lossy steps don't compound visibly.
+STRIP_CRF = "18"
+COMPOSITE_CRF = "20"
+PRESET = "fast"
+
+# How many cached artifacts to keep before pruning the oldest (by mtime).
+KEEP_COMPOSITES = 12
+KEEP_STRIPS = 60
+
+# Process-wide locks keyed by output path. NiceGUI runs one page instance per
+# browser tab, so every open tab schedules its own composite renders — without
+# a shared lock two tabs could settle on the same key together and run ffmpeg
+# against the same file at once (interleaved writes = an undecodable mp4).
+_path_locks_guard = threading.Lock()
+_path_locks: dict[str, threading.Lock] = {}
+
+
+def _path_lock(path: Path) -> threading.Lock:
+    """The shared lock for ``path``, created on first use. Entries are never
+    removed — a session only ever sees a handful of distinct render keys."""
+    with _path_locks_guard:
+        lock = _path_locks.get(str(path))
+        if lock is None:
+            lock = _path_locks[str(path)] = threading.Lock()
+        return lock
+
+
+def _run_ffmpeg_to(args: list[str], out_path: Path) -> None:
+    """Run ffmpeg (``args`` excludes the output file), writing to a temp file
+    beside ``out_path`` and atomically renaming it into place.
+
+    Readers — the browser fetching renders/, or the assembly pass reading strips
+    — only ever see a complete mp4: os.replace is atomic within one filesystem,
+    so an interrupted render leaves the previous file (or nothing) behind, never
+    a half-written one that 'exists' would otherwise treat as fresh.
+
+    The temp name keeps ffmpeg's .mp4 suffix on purpose: ffmpeg chooses the
+    muxer from the output extension, and a bare '.part' fails with EINVAL
+    (exit 234) before writing anything."""
+    tmp = out_path.with_name(
+        f".{out_path.stem}.{os.getpid()}-{uuid.uuid4().hex[:8]}.part.mp4")
+    try:
+        subprocess.run([*args, str(tmp)], check=True, capture_output=True)
+        os.replace(tmp, out_path)
+    finally:
+        tmp.unlink(missing_ok=True)  # a no-op once the rename succeeded
+
+
+def _output_is_decodable(path: Path) -> bool:
+    """True when ffmpeg can decode ``path`` end to end without errors.
+
+    Guards the 'file exists == fresh' cache against corrupt artifacts (a flaky
+    drive, an interrupted write): one broken mp4 cached as fresh would show
+    black in the browser forever and nothing would re-render it."""
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(path), "-f", "null", "-"],
+            capture_output=True, text=True, timeout=300)
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return False
+    return proc.returncode == 0 and not (proc.stderr or "").strip()
+
+
+def _even(n: float) -> int:
+    """Round down to an even integer ≥ 2 (yuv420p needs even dimensions)."""
+    return max(2, int(n) - int(n) % 2)
+
+
+def slot_cell_size(width: int, height: int, n_slots: int) -> tuple[int, int]:
+    """Size of one slot's cell in an N-way composite.
+
+    Cells are equal-width vertical slices of the project frame (thirds for three
+    tracks, halves for two); a single track gets the full frame. Widths round
+    down to even so every cell fits yuv420p — with awkward widths the composite
+    ends up a few pixels narrower than ``width``."""
+    if n_slots <= 1:
+        return _even(width), _even(height)
+    return _even(width / n_slots), _even(height)
+
+
+def composite_layout(plan: RenderPlan | None) -> list[dict] | None:
+    """Screen-order slot layout for rendered compositing, or None when the plan
+    isn't renderable yet.
+
+    Mirrors the live compositor's slot order ([Left, Main, Right], with a
+    flipped copy of Left replacing Right while mirror-right is on), but only
+    reports a layout when *every* visible track has segments and all of them are
+    done with clips — a partially rendered plan keeps using the live preview.
+    Each entry is {'track': plan track index, 'mirror': bool}; a mirror slot
+    reuses its source track's strip (flipped during assembly instead)."""
+    if not plan or not plan.tracks:
+        return None
+
+    def ready(track: Track | None) -> bool:
+        return (track is not None and bool(track.segments)
+                and all(s.status == "done" and s.output_path for s in track.segments))
+
+    mirror = len(plan.tracks) > 1 and bool(plan.tracks[1].mirror_right)
+    left = plan.tracks[1] if len(plan.tracks) >= 2 else None
+    right = plan.tracks[2] if len(plan.tracks) >= 3 and not mirror else None
+
+    # Everything with a visible slot must be ready; the mirrored-over right
+    # track is ignored (the timeline hides that row for the same reason).
+    checks = [plan.tracks[0]]
+    if left is not None:
+        checks.append(left)
+    if right is not None:
+        checks.append(right)
+    if not all(ready(t) for t in checks):
+        return None
+
+    slots: list[dict] = []
+    if left is not None:
+        slots.append({"track": 1, "mirror": False})
+    slots.append({"track": 0, "mirror": False})
+    if mirror:
+        slots.append({"track": 1, "mirror": True})
+    elif right is not None:
+        slots.append({"track": 2, "mirror": False})
+    return slots
+
+
+def composite_key(plan: RenderPlan | None) -> str | None:
+    """Short content key for the plan's composited preview video.
+
+    Built from what actually changes the rendered pixels: each visible slot's
+    source track (clip file names — clips are content-addressed, so a name is a
+    content identity — plus trimmed durations), the mirror flag and the project
+    resolution. Returns None when the plan isn't renderable yet (see
+    :func:`composite_layout`)."""
+    layout = composite_layout(plan)
+    if not layout:
+        return None
+    material = {
+        "slots": [
+            {"track": s["track"], "mirror": s["mirror"],
+             "segs": [[Path(seg.output_path).name, round(seg.duration_seconds, 3)]
+                      for seg in plan.tracks[s["track"]].segments]}
+            for s in layout
+        ],
+        "w": plan.width,
+        "h": plan.height,
+    }
+    blob = json.dumps(material, sort_keys=True)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def composite_path(key: str, base_dir: Path | None = None) -> Path:
+    """Where the composited preview for ``key`` lives — flat in renders/ so the
+    existing /api/projects/renders route serves it."""
+    root = project_dir() if base_dir is None else base_dir
+    return root / "renders" / f"composite-{key}.mp4"
+
+
+def _track_strip_key(track: Track) -> str:
+    """Content key for one track's concat strip — clip identities + durations.
+
+    Deliberately excludes the project resolution and the mirror flag: strips
+    normalize to their clips' own largest size, so changing those reuses the
+    existing strips instead of re-rendering them."""
+    material = [[Path(s.output_path).name, round(s.duration_seconds, 3)]
+                for s in track.segments]
+    return hashlib.sha256(json.dumps(material).encode("utf-8")).hexdigest()[:16]
+
+
+def render_track_strip(track: Track, out_path: Path) -> Path:
+    """Concat one track's clips into a single strip video, each trimmed to its
+    segment's length.
+
+    Every input is normalized the same way before concatenation (trim → reset
+    timestamps → fixed frame rate → letterbox to the largest size seen on this
+    track), because ffmpeg's concat filter needs uniform inputs — uploaded and
+    generated clips can differ in size, frame rate or length."""
+    clips = [s.output_path for s in track.segments]
+    durs = [round(s.duration_seconds, 3) for s in track.segments]
+
+    sizes = [probe_video_size(c) for c in clips]
+    known = [s for s in sizes if s is not None]
+    width = _even(max(w for w, _ in known)) if known else 768
+    height = _even(max(h for _, h in known)) if known else 448
+
+    parts = []
+    labels = []
+    for i, (clip, dur) in enumerate(zip(clips, durs)):
+        parts.append(
+            f"[{i}:v]trim=duration={dur},setpts=PTS-STARTPTS,"
+            f"fps={DEFAULT_FPS:g},"
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v{i}]")
+        labels.append(f"[v{i}]")
+    parts.append("".join(labels) + f"concat=n={len(clips)}:v=1:a=0[out]")
+
+    args = ["ffmpeg", "-y"]
+    for clip in clips:
+        args += ["-i", str(clip)]
+    args += ["-filter_complex", ";".join(parts), "-map", "[out]",
+             "-c:v", "libx264", "-crf", STRIP_CRF, "-preset", PRESET, "-an"]
+    _run_ffmpeg_to(args, out_path)
+    if not _output_is_decodable(out_path):
+        # Drop it rather than cache a corrupt strip: the assembly pass would
+        # otherwise bake its garbage into every composite built from this track.
+        out_path.unlink(missing_ok=True)
+        raise RuntimeError(f"strip render failed validation: {out_path}")
+    return out_path
+
+
+def _prune_old(directory: Path, pattern: str, keep: int) -> None:
+    """Delete files matching ``pattern`` beyond the newest ``keep`` (by mtime).
+
+    Cached strips/composites accumulate as the plan evolves; pruning keeps the
+    folder bounded without ever touching anything recently written."""
+    try:
+        files = sorted(directory.glob(pattern), key=lambda p: p.stat().st_mtime)
+    except OSError:
+        return
+    for stale in files[:-keep]:
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+
+
+def render_composite(plan: RenderPlan, base_dir: Path | None = None) -> Path:
+    """Render the plan's composited preview video and return its path.
+
+    Two stages: per-track concat strips (content-addressed under renders/tracks/,
+    so only tracks whose clips or durations changed are re-rendered), then one
+    assembly pass that scales each strip into its cell — letterboxed like the
+    live preview's ``object-fit: contain`` — flips mirror slots, freezes shorter
+    tracks onto their last frame (tpad) and stacks them side by side. The output
+    is named after :func:`composite_key`, so an existing file *is* a fresh one;
+    re-calling with an unchanged plan is a no-op. Writes are atomic (temp file +
+    rename) and every artifact passes a decode check before it's cached, so a
+    corrupt or interrupted render is deleted and retried rather than served as
+    black forever. A per-path lock keeps concurrent callers (one scheduler per
+    browser tab) from rendering the same key twice at once.
+
+    ``base_dir`` overrides the active project folder — callers that snapshot a
+    plan for a background thread pass the folder it was taken from, so switching
+    projects mid-render can't misplace the output."""
+    layout = composite_layout(plan)
+    key = composite_key(plan)
+    if layout is None or key is None:
+        raise ValueError("plan is not ready for compositing (segments without clips?)")
+
+    root = project_dir() if base_dir is None else base_dir
+    out_path = composite_path(key, root)
+    # One render per output path at a time (see _path_locks): the loser of the
+    # race waits here and then finds the file already fresh.
+    with _path_lock(out_path):
+        if out_path.exists():
+            return out_path
+
+        tracks_dir = root / "renders" / "tracks"
+        tracks_dir.mkdir(parents=True, exist_ok=True)
+
+        # Stage 1 — strips for the distinct source tracks (a mirror slot reuses
+        # the left track's strip; it gets flipped during assembly instead).
+        strips: dict[int, Path] = {}
+        for slot in layout:
+            t_idx = slot["track"]
+            if t_idx not in strips:
+                spath = tracks_dir / f"track-{_track_strip_key(plan.tracks[t_idx])}.mp4"
+                with _path_lock(spath):
+                    if not spath.exists():
+                        render_track_strip(plan.tracks[t_idx], spath)
+                strips[t_idx] = spath
+
+        # Stage 2 — assembly. Probe each strip for its real length (trim rounding can
+        # drift a frame from the plan's arithmetic); pad every input to the longest
+        # with cloned last frames, matching the live preview's freeze-past-end.
+        durations = []
+        for slot in layout:
+            d = probe_duration(strips[slot["track"]])
+            if d is None:
+                d = sum(s.duration_seconds for s in plan.tracks[slot["track"]].segments)
+            durations.append(d)
+        total = max(durations)
+
+        cell_w, cell_h = slot_cell_size(plan.width, plan.height, len(layout))
+        parts = []
+        labels = []
+        for i, slot in enumerate(layout):
+            flip = ",hflip" if slot["mirror"] else ""
+            pad_for = total - durations[i]
+            tpad = f",tpad=stop_mode=clone:stop_duration={pad_for:.3f}" if pad_for > 1e-6 else ""
+            parts.append(
+                f"[{i}:v]scale={cell_w}:{cell_h}:force_original_aspect_ratio=decrease,"
+                f"pad={cell_w}:{cell_h}:(ow-iw)/2:(oh-ih)/2,setsar=1{flip}{tpad}[s{i}]")
+            labels.append(f"[s{i}]")
+        if len(layout) > 1:
+            parts.append("".join(labels) + f"hstack=inputs={len(layout)}[out]")
+
+        args = ["ffmpeg", "-y"]
+        for slot in layout:
+            args += ["-i", str(strips[slot["track"]])]
+        out_label = "[out]" if len(layout) > 1 else labels[0]
+        args += ["-filter_complex", ";".join(parts), "-map", out_label,
+                 "-c:v", "libx264", "-crf", COMPOSITE_CRF, "-preset", PRESET,
+                 # Keyframe about every second: scrubbing lands on a nearby frame
+                 # instead of decoding from the start.
+                 "-g", f"{DEFAULT_FPS:g}", "-an", "-movflags", "+faststart"]
+        _run_ffmpeg_to(args, out_path)
+
+        if not _output_is_decodable(out_path):
+            # Never cache a corrupt composite: 'exists' means fresh, and a broken
+            # mp4 would show black in the browser with nothing to re-render it.
+            # Deleting lets the next scheduler tick try again (after backoff).
+            out_path.unlink(missing_ok=True)
+            raise RuntimeError(f"composite render failed validation: {out_path}")
+
+    _prune_old(tracks_dir, "track-*.mp4", KEEP_STRIPS)
+    _prune_old(root / "renders", "composite-*.mp4", KEEP_COMPOSITES)
+    return out_path

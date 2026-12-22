@@ -27,14 +27,15 @@ backend/
   storage.py            project folder persistence, content-addressed media
   queue.py              single background worker draining segment renders
   generate.py           generation-API client (queue job, poll, store clip)
-  render.py             ffmpeg helpers + final concat
+  render.py             ffmpeg helpers, final concat, rendered composite preview
   api.py                /api/* routes (project state, images/clips/renders, etc.)
 frontend/
   app.py                the NiceGUI page: toolbar, sidebar tabs, timeline wiring
   timeline.py/.js       native timeline widget — canvas rows, drag/click logic,
                         playhead + ruler scrubbing
-  compositor.py/.js     live multi-track preview — synced video slots driven by
-                        one playhead (instant seek, no pre-render)
+  compositor.py/.js     multi-track preview widget — synced video slots driven
+                        by one playhead; shows live slots or the rendered
+                        composite mp4 depending on what's fresh
   segment_tab.py        selected-segment editor (prompt, frames, clip, generate)
   project_tab.py        resolution + track count / mirror-right settings
   media_tab.py          browse the project's stored clips/images
@@ -80,11 +81,31 @@ one video slot per visible track — [Left | Main | Right], or a flipped copy of
 the left track when mirror-right is on — all driven by a single global
 playhead time. Tracks run concurrently from t=0 within their own row, so the
 cursor maps directly onto every slot: crossing a segment boundary swaps that
-slot's `src`, everything else is an instant seek. Nothing is pre-rendered;
-play/pause/loop and the time readout are client-side, and playback ticks back
-to app.py so the timeline playhead follows along. The final encoded output
-(per-track concat strips assembled into thirds) is still to come — the preview
-is not pixel-identical to it by design.
+slot's `src`, everything else is an instant seek. During playback each slot's
+element plays natively (`video.play()`) on its own decoder — the animation-frame
+clock only advances the playhead, swaps src at boundaries and re-seeks elements
+that drift more than 0.5s, so steady-state playback involves no per-frame
+seeking. Play/pause/loop and the time readout are client-side, and playback
+ticks back to app.py so the timeline playhead follows along.
+
+### Rendered composite preview
+Once every visible track's segments are rendered, ffmpeg pre-renders the same
+layout into a single mp4 (`backend/render.py`): per-track concat strips under
+`renders/tracks/` (content-addressed — only tracks whose clips or durations
+changed re-render), then one assembly pass that letterboxes each strip into its
+cell, `hflip`s mirror slots and freezes shorter tracks onto their last frame.
+The composite is cached as `renders/composite-<key>.mp4`, where the key hashes
+clip identities + durations + layout + resolution — so "the file exists" means
+"it's fresh".
+
+app.py renders it automatically: once the plan has carried a renderable content
+key for ~1.5s without changing, an ffmpeg job runs in the background (live slots
+keep showing until its mp4 lands). The preview **auto-switches** to the rendered
+composite when one exists and falls back to live slots while it's missing or
+rendering; a small corner badge names the current mode (Live / Rendering… /
+Rendered). Failures back off for 15s so a bad clip can't spin ffmpeg, and stale
+composites/strips are pruned by mtime. The final export can reuse this same
+assembly pass with different encoding settings — it isn't wired up yet.
 
 ## Storage
 A project is a folder: `timeline.json` (the plan, with backups before each
@@ -99,11 +120,13 @@ restored on launch.
 .venv/bin/python -m pytest tests/ -q
 ```
 Covers the track model + legacy migration, all plan_ops edits (including
-track-scoping rules), arrow-key navigation helpers, and track-count resizing.
+track-scoping rules), arrow-key navigation helpers, track-count resizing, and
+the rendered-composite pipeline (layout/key rules + mocked ffmpeg commands).
 
 ## Known gaps / TODOs
 - The final output doesn't composite tracks yet: `concat` still lays every
-  segment's clip end to end. Planned: cached per-track concat strips + one
-  ffmpeg assembly pass into thirds (with `hflip` for mirror-right).
+  segment's clip end to end. The rendered preview already builds the right
+  thing (per-track strips + one assembly pass with `hflip` for mirror-right);
+  re-wiring "Concat Final Video" onto it is the follow-up.
 - Drag-in source clips with trim handles and a waveform on the timeline are
   still to come (trim/speed ffmpeg plumbing exists in `render.py`).
