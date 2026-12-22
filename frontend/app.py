@@ -177,6 +177,12 @@ def prompts_payload(plan: RenderPlan) -> dict[str, bool]:
     return {s.id: bool(s.prompt) for s in all_segments(plan)}
 
 
+def thumbs_payload(plan: RenderPlan) -> dict[str, str]:
+    """Segment id -> clip URL for every segment that has a current clip — the
+    timeline draws each one's first frame as a dim thumbnail inside its block."""
+    return {s.id: url for s in all_segments(plan) if (url := clip_url(s))}
+
+
 def clip_url(seg: Segment) -> str | None:
     """URL of a segment's rendered/uploaded clip, or None when it has none yet.
     Clips are content-addressed (<sha256>.mp4); fall back to the legacy
@@ -573,6 +579,7 @@ def build_page() -> None:
                 tracks_payload(plan),
                 statuses=statuses_payload(plan),
                 prompts=prompts_payload(plan),
+                thumbs=thumbs_payload(plan),
             )
             set_timeline_box_height(plan)
             total_label.text = f'Total {plan.duration:.1f}s'
@@ -643,6 +650,9 @@ def build_page() -> None:
                 'show_end_copy': bool(seg.start_image_path),
             })
             timeline.set_segment_status(seg.id, seg.status)
+            # Clip swaps (upload / history pick) land here — refresh the block's
+            # thumbnail so it shows what the segment now points at.
+            timeline.set_segment_thumb(seg.id, clip_url(seg))
 
         def refresh_status(seg_id: str) -> None:
             """Mirror a segment's render status onto its canvas block and, if it's the
@@ -650,6 +660,10 @@ def build_page() -> None:
             seg = find_segment(seg_id)
             status = seg.status if seg else 'empty'
             timeline.set_segment_status(seg_id, status)
+            # A finished render (or a re-render with new content) changes the clip
+            # URL — keep the block's thumbnail in step. Cheap no-op otherwise:
+            # the widget caches videos by URL and only repaints on real change.
+            timeline.set_segment_thumb(seg_id, clip_url(seg) if seg else None)
             if state['sel_id'] == seg_id:
                 segment_widget.update_generate_button(status in ('queued', 'rendering'))
                 err = f' — {seg.error}' if seg and seg.error else ''

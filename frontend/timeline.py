@@ -14,7 +14,8 @@ def timeline_height(visible_tracks: int) -> int:
 
 class Timeline(Element, component='timeline.js'):
     def __init__(self, *, tracks=None, segment_status=None, segment_prompts=None,
-                 on_select=None, on_resize=None, on_reorder=None, on_seek=None):
+                 segment_thumbs=None, on_select=None, on_resize=None,
+                 on_reorder=None, on_seek=None):
         super().__init__()
         # One row per track: {segments: [{id, duration}], hidden}. Hidden rows
         # (e.g. the right track while mirroring) stay in the list so the track
@@ -22,6 +23,7 @@ class Timeline(Element, component='timeline.js'):
         self._props['tracks'] = tracks if tracks is not None else [{'segments': []}]
         self._props['segmentStatus'] = segment_status or {}    # segId -> status
         self._props['segmentPrompts'] = segment_prompts or {}  # segId -> has prompt
+        self._props['segmentThumbs'] = segment_thumbs or {}    # segId -> clip URL
         self._props['selected'] = None                         # {'track': int, 'id': str|None} | None
         self._props['cursor'] = None                           # playhead time (s) | None
         if on_select:
@@ -33,11 +35,13 @@ class Timeline(Element, component='timeline.js'):
         if on_seek:
             self.on('seek', on_seek)        # e.args = {'t': float} — ruler scrub
 
-    def load(self, tracks, statuses, prompts):
+    def load(self, tracks, statuses, prompts, thumbs=None):
         """Replace everything in one round trip."""
         self._props['tracks'] = tracks
         self._props['segmentStatus'] = dict(statuses)
         self._props['segmentPrompts'] = dict(prompts)
+        if thumbs is not None:
+            self._props['segmentThumbs'] = dict(thumbs)
         self.update()
 
     def set_tracks(self, tracks):
@@ -58,6 +62,17 @@ class Timeline(Element, component='timeline.js'):
 
     def set_segment_status(self, seg_id, status):
         self._props['segmentStatus'] = {**self._props['segmentStatus'], seg_id: status}
+        self.update()
+
+    def set_segment_thumb(self, seg_id, url):
+        """Point one segment's timeline thumbnail at its clip ``url``; a falsy
+        url clears it (the widget releases the video and repaints)."""
+        thumbs = dict(self._props['segmentThumbs'])
+        if url:
+            thumbs[seg_id] = url
+        else:
+            thumbs.pop(seg_id, None)
+        self._props['segmentThumbs'] = thumbs
         self.update()
 
     def select(self, track_idx, seg_id=None):

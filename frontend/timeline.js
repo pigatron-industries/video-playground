@@ -4,8 +4,10 @@
 // one row per track, each an ordered list of segments laid end to end from t=0
 // *within that row*; hidden rows (e.g. the right track while mirroring) stay in
 // the array so event track indices keep pointing at the right plan track.
-// segmentStatus / segmentPrompts are flat maps keyed by segment id (ids are
-// unique project-wide). selected is {track, id} or null. cursor is the playhead
+// segmentStatus / segmentPrompts / segmentThumbs are flat maps keyed by segment
+// id (ids are unique project-wide); segmentThumbs maps an id to a clip URL whose
+// first frame is drawn as a small chip on the left of the block. selected is
+// {track, id} or null. cursor is the playhead
 // time in seconds (or null to hide it) — dragging the ruler band moves it
 // locally and emits 'seek' (throttled while dragging, always on release).
 // Events out: 'select' ({track, id}), 'resize' ({track, id, duration}),
@@ -25,6 +27,9 @@ const MIN_DURATION = 0.5; // keep in sync with backend/plan_ops.py
 const MIN_VISIBLE = 30;   // the ruler always spans at least this many seconds
 const TAIL_PAD = 20;      // empty room after the last segment (seconds)
 const SEEK_EMIT_MS = 80;  // throttle for 'seek' events streamed while scrubbing
+const THUMB_MIN_W = 40;   // blocks narrower than this skip the clip thumbnail
+const THUMB_W = 32;       // width of the first-frame chip inside a block
+const THUMB_PAD = 4;      // inset between the chip and the block's edges
 
 // Row labels by track position (index 0 = main, 1 = left/side, 2 = right/side).
 const TRACK_LABELS = ['Main', 'Left', 'Right'];
@@ -55,6 +60,7 @@ export default {
     tracks:         { type: Array,  default: () => [] },   // [{segments:[{id,duration}], hidden}]
     segmentStatus:  { type: Object, default: () => ({}) }, // segment id -> status
     segmentPrompts: { type: Object, default: () => ({}) }, // segment id -> has prompt
+    segmentThumbs:  { type: Object, default: () => ({}) }, // segment id -> clip URL (thumbnail)
     selected:       { type: Object, default: null },       // {track, id} | null
     cursor:         { type: Number, default: null },       // playhead time (s) | null
   },
@@ -109,6 +115,8 @@ export default {
     },
     segmentStatus:  { handler() { this.draw(); }, deep: true },
     segmentPrompts: { handler() { this.draw(); }, deep: true },
+    // New clip URLs start loading off-screen; finished frames repaint the blocks.
+    segmentThumbs:  { handler() { this.syncThumbs(); this.draw(); }, deep: true, immediate: true },
     selected:       { handler() { this.draw(); }, deep: true },
     cursor(v) {
       // A prop push far from the locally-scrubbed time takes over (playhead
@@ -141,6 +149,7 @@ export default {
   beforeUnmount() {
     window.removeEventListener('mouseup', this.onUp);
     if (this._ro) this._ro.disconnect();
+    this.disposeThumbs();
   },
 
   methods: {
@@ -355,12 +364,35 @@ export default {
         this.roundRect(x1, top, w, SEG_H, 6);
         ctx.fillStyle = colors.fill;
         ctx.fill();
+
+        // Clip thumbnail: the segment's first frame as a small chip on the left
+        // of the block (cover-cropped), so its content is recognizable at a
+        // glance without covering the status fill or the labels.
+        const thumb = w >= THUMB_MIN_W ? this.thumbFor(s.id) : null;
+        let chip = null;  // {x, y, w, h} of the drawn chip — label layout uses it
+        if (thumb) {
+          chip = { x: x1 + THUMB_PAD, y: top + THUMB_PAD,
+                   w: Math.min(THUMB_W, w - 2 * THUMB_PAD), h: SEG_H - 2 * THUMB_PAD };
+          ctx.save();
+          this.roundRect(chip.x, chip.y, chip.w, chip.h, 4);
+          ctx.clip();
+          this.drawImageCover(thumb, chip.x, chip.y, chip.w, chip.h);
+          ctx.restore();
+        }
+
+        // Re-trace the block's outline before stroking: save/restore doesn't
+        // preserve the current path, so after the chip's clip the stroke would
+        // otherwise trace the chip's rectangle instead of the whole block.
+        this.roundRect(x1, top, w, SEG_H, 6);
         ctx.lineWidth = isSelected ? 2 : 1;
         ctx.strokeStyle = isSelected ? '#e6e6ea' : colors.stroke;
         ctx.stroke();
 
-        if (w >= 36) {
-          const cx = x1 + w / 2;
+        // Labels center in the space left of the thumbnail chip; a block too
+        // narrow for a readable label beside it shows just the chip.
+        const labelLeft = chip ? chip.x + chip.w : x1;
+        if (w >= 36 && x1 + w - labelLeft >= 30) {
+          const cx = (labelLeft + x1 + w) / 2;
           const cy = top + SEG_H / 2;
           const dur = (s.end - s.start).toFixed(1) + 's';
           ctx.textAlign = 'center';
@@ -412,6 +444,104 @@ export default {
       ctx.closePath();
       ctx.fill();
       ctx.restore();
+    },
+
+    // ---- clip thumbnails ----------------------------------------------------
+    // Each segment's clip URL (segmentThumbs prop) is loaded into an off-screen
+    // <video>; once a frame is decoded it's blitted into the block's left-hand
+    // chip by draw().
+    // The videos live in a hidden host div — some browsers only decode frames
+    // for attached elements. The cache is keyed by URL, so a clip shared between
+    // segments loads exactly once. Underscore-prefixed on purpose: kept out of
+    // Vue's reactivity so the video elements are never proxied.
+
+    thumbHost() {
+      if (!this._thumbHost) {
+        this._thumbHost = document.createElement('div');
+        this._thumbHost.style.cssText =
+          'position:absolute;left:-99999px;top:0;width:1px;height:1px;' +
+          'overflow:hidden;pointer-events:none';
+        document.body.appendChild(this._thumbHost);
+      }
+      return this._thumbHost;
+    },
+
+    syncThumbs() {
+      if (!this._thumbCache) this._thumbCache = {};
+      const wanted = new Set(Object.values(this.segmentThumbs || {}));
+      // Release videos whose clip is no longer referenced (deleted segment,
+      // replaced clip), then start loading anything not cached yet.
+      for (const url of Object.keys(this._thumbCache)) {
+        if (!wanted.has(url)) this.disposeThumb(url);
+      }
+      for (const url of wanted) this.ensureThumb(url);
+    },
+
+    ensureThumb(url) {
+      if (this._thumbCache[url]) return;
+      const v = document.createElement('video');
+      v.muted = true;
+      v.playsInline = true;
+      v.preload = 'auto';  // local server — cheap, and guarantees a decodable frame
+      const entry = { video: v, ready: false };
+      this._thumbCache[url] = entry;
+      v.addEventListener('loadeddata', () => {
+        // Seek just past zero so browsers that only paint frames after a seek
+        // (Firefox/Safari) decode one for the canvas. A zero/unknown duration
+        // leaves nothing to seek to — use whatever frame is already decoded.
+        const d = v.duration;
+        const t = Number.isFinite(d) && d > 0 ? Math.min(0.1, d * 0.25) : 0;
+        if (t <= 0) { this.markThumbReady(entry); return; }
+        try { v.currentTime = t; } catch (_) { this.markThumbReady(entry); }
+      });
+      v.addEventListener('seeked', () => this.markThumbReady(entry));
+      // A clip that fails to load simply keeps its status-colored block.
+      v.addEventListener('error', () => {});
+      this.thumbHost().appendChild(v);
+      v.src = url;
+    },
+
+    markThumbReady(entry) {
+      if (entry.ready) return;
+      entry.ready = true;
+      this.draw();  // repaint so the freshly decoded frame shows up
+    },
+
+    disposeThumb(url) {
+      const entry = this._thumbCache && this._thumbCache[url];
+      if (!entry) return;
+      const v = entry.video;
+      try { v.pause(); } catch (_) { /* never played */ }
+      v.removeAttribute('src');
+      try { v.load(); } catch (_) { /* reset is best-effort */ }  // abort fetch, free buffer
+      if (v.parentNode) v.parentNode.removeChild(v);
+      delete this._thumbCache[url];
+    },
+
+    disposeThumbs() {
+      for (const url of Object.keys(this._thumbCache || {})) this.disposeThumb(url);
+      if (this._thumbHost && this._thumbHost.parentNode) {
+        this._thumbHost.parentNode.removeChild(this._thumbHost);
+      }
+      this._thumbHost = null;
+    },
+
+    // The decoded frame element for a segment, or null while it has no clip /
+    // hasn't finished loading.
+    thumbFor(segId) {
+      const url = this.segmentThumbs && this.segmentThumbs[segId];
+      if (!url) return null;
+      const entry = this._thumbCache && this._thumbCache[url];
+      return entry && entry.ready ? entry.video : null;
+    },
+
+    // Draw a video frame filling (x, y, w, h), cover-cropped like object-fit:cover.
+    drawImageCover(video, x, y, w, h) {
+      const vw = video.videoWidth, vh = video.videoHeight;
+      if (!vw || !vh) return;
+      const scale = Math.max(w / vw, h / vh);
+      const dw = vw * scale, dh = vh * scale;
+      this.ctx.drawImage(video, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
     },
 
     // ---- events out -------------------------------------------------------
