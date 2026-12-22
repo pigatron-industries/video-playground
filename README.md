@@ -127,6 +127,6 @@ the rendered-composite pipeline (layout/key rules + mocked ffmpeg commands).
 - The final output doesn't composite tracks yet: `concat` still lays every
   segment's clip end to end. The rendered preview already builds the right
   thing (per-track strips + one assembly pass with `hflip` for mirror-right);
-  re-wiring "Concat Final Video" onto it is the follow-up.
+  re-wiring "Render" onto it is the follow-up.
 - Drag-in source clips with trim handles and a waveform on the timeline are
   still to come (trim/speed ffmpeg plumbing exists in `render.py`).

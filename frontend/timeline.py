@@ -14,7 +14,7 @@ def timeline_height(visible_tracks: int) -> int:
 
 class Timeline(Element, component='timeline.js'):
     def __init__(self, *, tracks=None, segment_status=None, segment_prompts=None,
-                 segment_thumbs=None, on_select=None, on_resize=None,
+                 segment_thumbs=None, beats=None, on_select=None, on_resize=None,
                  on_reorder=None, on_seek=None, on_clip_drop=None):
         super().__init__()
         # One row per track: {segments: [{id, duration}], hidden, kind}. Hidden
@@ -25,6 +25,7 @@ class Timeline(Element, component='timeline.js'):
         self._props['segmentStatus'] = segment_status or {}    # segId -> status
         self._props['segmentPrompts'] = segment_prompts or {}  # segId -> has prompt
         self._props['segmentThumbs'] = segment_thumbs or {}    # segId -> clip URL
+        self._props['beats'] = beats                           # {bpm, beats: [t,...]} | None
         self._props['selected'] = None                         # {'track': int, 'id': str|None} | None
         self._props['cursor'] = None                           # playhead time (s) | None
         if on_select:
@@ -90,4 +91,10 @@ class Timeline(Element, component='timeline.js'):
         scrubbing the ruler the widget keeps its own local value until this one
         converges with it, so pushes never make the playhead flicker back."""
         self._props['cursor'] = None if t is None else float(t)
+        self.update()
+
+    def set_beats(self, beats):
+        """Push beat markers to the ruler. ``beats`` is ``{bpm, beats: [t,...]}``
+        or None to clear them."""
+        self._props['beats'] = beats
         self.update()

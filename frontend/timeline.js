@@ -62,6 +62,7 @@ export default {
     segmentStatus:  { type: Object, default: () => ({}) }, // segment id -> status
     segmentPrompts: { type: Object, default: () => ({}) }, // segment id -> has prompt
     segmentThumbs:  { type: Object, default: () => ({}) }, // segment id -> clip URL (thumbnail)
+    beats:          { type: Object, default: null },       // {bpm, beats:[t,...]} | null
     selected:       { type: Object, default: null },       // {track, id} | null
     cursor:         { type: Number, default: null },       // playhead time (s) | null
   },
@@ -121,6 +122,7 @@ export default {
     segmentPrompts: { handler() { this.draw(); }, deep: true },
     // New clip URLs start loading off-screen; finished frames repaint the blocks.
     segmentThumbs:  { handler() { this.syncThumbs(); this.draw(); }, deep: true, immediate: true },
+    beats:          { handler() { this.draw(); } },
     selected:       { handler() { this.draw(); }, deep: true },
     cursor(v) {
       // A prop push far from the locally-scrubbed time takes over (playhead
@@ -289,6 +291,32 @@ export default {
         ctx.lineTo(x, RULER_Y + 4);
         ctx.stroke();
         ctx.fillText(t + 's', x - 8, RULER_Y - 10);
+      }
+
+      // Beat markers: thin ticks at each beat time, stronger every 4th (downbeat estimate).
+      if (this.beats && this.beats.beats && this.beats.beats.length > 0) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(77,208,225,0.6)';  // cyan-ish to match playhead
+        ctx.lineWidth = 1;
+        const beatTimes = this.beats.beats;
+        for (let i = 0; i < beatTimes.length; i++) {
+          const t = beatTimes[i];
+          if (t > rulerEnd) break;  // beats beyond the visible range
+          const x = this.timeToX(t);
+          const isDownbeat = (i % 4 === 0);
+          ctx.lineWidth = isDownbeat ? 2 : 1;
+          ctx.beginPath();
+          ctx.moveTo(x, RULER_Y - (isDownbeat ? 8 : 5));
+          ctx.lineTo(x, RULER_Y + (isDownbeat ? 8 : 5));
+          ctx.stroke();
+        }
+        // BPM label near the start of the ruler.
+        if (this.beats.bpm) {
+          ctx.fillStyle = 'rgba(77,208,225,0.9)';
+          ctx.font = '11px -apple-system, sans-serif';
+          ctx.fillText(Math.round(this.beats.bpm) + ' BPM', LEFT + 4, RULER_Y + 16);
+        }
+        ctx.restore();
       }
 
       for (const row of this.visRows()) {

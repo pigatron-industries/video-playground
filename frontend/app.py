@@ -44,8 +44,10 @@ from backend.render import (
     composite_key,
     concat_segments,
     extract_audio_clip,
+    probe_duration,
     render_composite,
 )
+from backend.beats import analyze_beats, audio_items_from_plan, load_cached_beats
 from backend.storage import (
     active_folder,
     load_plan,
@@ -465,6 +467,8 @@ def build_page() -> None:
                                 on_history_select=lambda path: on_history_select(path),
                                 on_media_drop=lambda: handle_media_drop(),
                                 on_mirror_toggle=lambda value: handle_segment_mirror(value),
+                                on_analyze_beats=lambda: analyze_project_beats(),
+                                on_expand_clip=lambda: expand_selected_clip(),
                             )
 
                         with ui.tab_panel(project_tab):
@@ -1092,6 +1096,82 @@ def build_page() -> None:
             save_plan(plan)
             push_timeline(plan)
 
+        async def analyze_project_beats() -> None:
+            """Analyze the audio track's beats and push them to the timeline ruler.
+
+            Runs librosa in a background thread; failures are logged and the user
+            is notified. Results are cached until the audio bed changes."""
+            if not is_open():
+                ui.notify('Open a project folder first.', type='warning')
+                return
+            plan = load_plan()
+            items = audio_items_from_plan(plan)
+            if not items:
+                ui.notify('No rendered audio clips to analyze — add some to the audio track first.',
+                          type='warning')
+                return
+
+            base = active_folder()
+            if base is None:
+                return
+
+            # Check cache first — fast path.
+            cached = load_cached_beats(base, items)
+            if cached is not None:
+                timeline.set_beats(cached)
+                ui.notify(f'Beats loaded from cache ({len(cached["beats"])} beats, '
+                          f'{cached["bpm"]:.0f} BPM).', type='positive')
+                return
+
+            # Run analysis off the event loop.
+            ui.notify('Analyzing beats…', type='info')
+            try:
+                result = await run.io_bound(analyze_beats, items, base)
+            except Exception as exc:  # noqa: BLE001
+                print(f'beat analysis failed: {exc}')
+                ui.notify(f'Beat analysis failed: {exc}', type='negative')
+                return
+
+            if result is None:
+                ui.notify('No beats detected in the audio.', type='warning')
+                timeline.set_beats(None)
+                return
+
+            timeline.set_beats(result)
+            ui.notify(f'Detected {len(result["beats"])} beats at {result["bpm"]:.0f} BPM.',
+                      type='positive')
+
+        async def expand_selected_clip() -> None:
+            """Stretch the selected segment (video or audio) to its clip's full
+            media length.
+
+            Uploads and renders land trimmed to the segment's current duration;
+            this sets the duration to what ffprobe reports for the file, so the
+            whole clip plays (later segments on the track shift accordingly)."""
+            seg = current_segment()
+            if seg is None:
+                return
+            plan = load_plan()
+            if not seg.output_path:
+                ui.notify('This segment has no clip loaded yet.', type='warning')
+                return
+
+            # ffprobe is a subprocess — keep it off the event loop.
+            full = await run.io_bound(probe_duration, str(seg.output_path))
+            if full is None or full <= 0:
+                ui.notify('Could not read the clip\'s duration.', type='negative')
+                return
+
+            if resize_segment(plan, seg.id, float(full)):
+                save_plan(plan)
+                push_timeline(plan)
+                # An audio-track change invalidates any beats on the ruler.
+                t_idx = plan.track_index_of(seg.id)
+                if t_idx is not None and plan.tracks[t_idx].kind == 'audio':
+                    timeline.set_beats(None)
+                ui.notify(f'Segment expanded to {full:.1f}s.', type='positive')
+            segment_widget.set_duration(seg.duration_seconds)
+
         def handle_mirror_toggle(value: bool) -> None:
             """Turn mirror-right on/off (Project tab switch — a property of the
             second *video* track). With it on, the right row is hidden: its video
@@ -1462,6 +1542,13 @@ def build_page() -> None:
             # A fresh project starts with the playhead at zero.
             compositor.seek(0.0)
             timeline.set_cursor(0.0)
+            # Load cached beats if available (fast path — no analysis).
+            items = audio_items_from_plan(plan)
+            base = active_folder()
+            if items and base is not None:
+                cached = load_cached_beats(base, items)
+                if cached is not None:
+                    timeline.set_beats(cached)
 
         async def open_project() -> None:
             # Server-side folder dialog (see path_picker.py) — the browser can't

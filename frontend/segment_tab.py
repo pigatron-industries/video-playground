@@ -94,6 +94,8 @@ class SegmentTab:
         on_duration_change=None,
         on_media_drop=None,
         on_mirror_toggle=None,
+        on_analyze_beats=None,
+        on_expand_clip=None,
     ) -> None:
         self._on_prompt_change_cb = on_prompt_change
         self._on_frame_upload_cb = on_frame_upload
@@ -106,6 +108,8 @@ class SegmentTab:
         self._on_duration_change_cb = on_duration_change
         self._on_media_drop_cb = on_media_drop
         self._on_mirror_toggle_cb = on_mirror_toggle
+        self._on_analyze_beats_cb = on_analyze_beats
+        self._on_expand_clip_cb = on_expand_clip
         self._fps = 24.0
 
         with ui.column().classes('gap-2 w-full').style(
@@ -237,6 +241,23 @@ class SegmentTab:
                                 on_upload=self._on_clip_upload,
                             ).props('dense accept=.mp4,.mov,.m4v,.webm,.mkv,.avi,'
                                     '.mp3,.wav,.m4a,.aac,.ogg,.flac').classes('w-full')
+
+                        # Clip actions: stretch this segment to its clip's full
+                        # media length instead of the trimmed duration (any kind),
+                        # plus beat analysis onto the timeline ruler (audio only —
+                        # visibility set in set_segment).
+                        with ui.row().classes('items-center w-full no-wrap').style(
+                            'gap: 4px'
+                        ) as self.clip_actions_row:
+                            self.analyze_beats_button = ui.button(
+                                'Analyze Beats', icon='music_note',
+                                on_click=self._on_analyze_beats,
+                            ).props('dense outlined dark')
+                            self.expand_clip_button = ui.button(
+                                'Expand to Full Length', icon='unfold_more',
+                                on_click=self._on_expand_clip,
+                            ).props('dense outlined dark')
+                        self.analyze_beats_button.visible = False  # audio segments only
 
                     # ---- Edit tab: rendering / editing info ---------------
                     with ui.tab_panel(edit_tab):
@@ -370,6 +391,22 @@ class SegmentTab:
         if self._on_mirror_toggle_cb is not None:
             self._on_mirror_toggle_cb(bool(e.value))
 
+    async def _on_analyze_beats(self) -> None:
+        """Run the audio track's beat analysis (app.py's handler awaits it)."""
+        if self._on_analyze_beats_cb is not None:
+            result = self._on_analyze_beats_cb()
+            # app.py's handler runs librosa off the event loop; await it.
+            if hasattr(result, '__await__'):
+                await result
+
+    async def _on_expand_clip(self) -> None:
+        """Stretch this segment to its clip's full media length."""
+        if self._on_expand_clip_cb is not None:
+            result = self._on_expand_clip_cb()
+            # app.py's handler probes the file with ffprobe; await it.
+            if hasattr(result, '__await__'):
+                await result
+
     # -- public API -------------------------------------------------------
     @staticmethod
     def _set_thumb(img, url: str | None) -> None:
@@ -439,6 +476,9 @@ class SegmentTab:
                                view.get('kind') or 'video')
         self.mirror_row.visible = not is_audio
         self.mirror_switch.value = bool(view.get('mirror'))
+        # Beat analysis only makes sense for audio segments; the full-length
+        # expand works on any clip.
+        self.analyze_beats_button.visible = is_audio
         # Corner delete buttons only make sense when a frame is set; the copy
         # buttons only when there is something to copy.
         self.start_delete.visible = bool(start_url)

@@ -1,0 +1,178 @@
+"""Beat detection for audio tracks using librosa.
+
+Analyzes the concatenated audio bed (same content as renders/audio.m4a) and
+returns beat timestamps in seconds plus the estimated BPM. Results are cached
+as a sidecar JSON file keyed by the audio strip's content hash, so re-analysis
+only happens when clips or durations change.
+"""
+
+import hashlib
+import json
+import subprocess
+from pathlib import Path
+
+import numpy as np
+
+
+def _audio_strip_key(items: list[tuple[str, float]]) -> str:
+    """Content key for an audio bed — the clip identities, their order and the
+    lengths they're trimmed to (a resized segment changes the bed). Mirrors
+    render._audio_strip_key so both caches stay in sync."""
+    material = [[Path(p).name, round(dur, 3)] for p, dur in items]
+    return hashlib.sha256(json.dumps(material).encode("utf-8")).hexdigest()[:16]
+
+
+def _sidecar(path: Path) -> Path:
+    """The little text file beside a fixed-name artifact that records which
+    content key it was rendered from."""
+    return path.with_name(f"{path.stem}.key")
+
+
+def _sidecar_matches(path: Path, key: str) -> bool:
+    """True when ``path`` exists and its sidecar records exactly ``key``."""
+    if not path.exists():
+        return False
+    try:
+        return _sidecar(path).read_text().strip() == key
+    except OSError:
+        return False
+
+
+def _build_audio_bed(items: list[tuple[str, float]], out_path: Path) -> None:
+    """Concatenate the audio track's clips into one bed at ``out_path``.
+
+    Each clip is trimmed to its segment's length so the bed lines up with the
+    picture timeline; inputs are resampled to a common rate before concatenation.
+    Mirrors render._mux_audio_bed but writes a standalone file for analysis."""
+    if not items:
+        raise ValueError("No audio clips to analyze")
+
+    parts = []
+    for i, (clip, dur) in enumerate(items):
+        parts.append(f"[{i}:a]atrim=end={dur:.3f},asetpts=PTS-STARTPTS,"
+                     f"aformat=sample_rates=48000:channel_layouts=stereo[a{i}]")
+    # Join the per-clip filters with semicolons, then append the concat filter.
+    filter_complex = ";".join(parts) + ";" + \
+                     "".join(f"[a{i}]" for i in range(len(items))) + \
+                     f"concat=n={len(items)}:v=0:a=1[out]"
+
+    args = ["ffmpeg", "-y"]
+    for clip, _dur in items:
+        args += ["-i", str(clip)]
+    args += ["-filter_complex", filter_complex, "-map", "[out]",
+             "-c:a", "aac", "-b:a", "192k"]
+
+    subprocess.run(args + [str(out_path)], check=True, capture_output=True)
+
+
+def analyze_beats(items: list[tuple[str, float]], base_dir: Path) -> dict | None:
+    """Analyze the audio bed's beats and return ``{bpm, beats}`` or None on failure.
+
+    ``items`` is the audio track's segments as (clip_path, duration_seconds), laid
+    end to end from t=0 — the same layout contract a video slot uses. ``base_dir``
+    is the project folder; the bed and cache live in its renders/ subfolder.
+
+    Returns None when there are no clips or librosa can't find beats (e.g. silence).
+    """
+    if not items:
+        return None
+
+    key = _audio_strip_key(items)
+    bed_path = base_dir / "renders" / "beats-source.m4a"
+    cache_path = base_dir / "renders" / "beats.json"
+
+    # Fast path: cached result for this exact content.
+    if _sidecar_matches(cache_path, key):
+        try:
+            return json.loads(cache_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            pass  # corrupt cache — re-analyze
+
+    # Build the bed (or reuse a fresh one from a previous run).
+    if not _sidecar_matches(bed_path, key):
+        try:
+            _build_audio_bed(items, bed_path)
+            _sidecar(bed_path).write_text(key)
+        except subprocess.CalledProcessError as exc:
+            print(f"beat analysis: ffmpeg failed to build audio bed: {exc}")
+            return None
+
+    # Decode to raw PCM via ffmpeg (librosa.load doesn't handle m4a reliably).
+    try:
+        import librosa
+        import soundfile as sf
+
+        # Decode the bed to a temporary WAV file that librosa/soundfile can read.
+        wav_path = base_dir / "renders" / "beats-source.wav"
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(bed_path), "-acodec", "pcm_s16le",
+             "-ar", "22050", "-ac", "1", str(wav_path)],
+            check=True, capture_output=True)
+
+        y, sr = sf.read(str(wav_path))
+        # soundfile returns (n_samples, n_channels); we asked for mono so squeeze.
+        if y.ndim > 1:
+            y = y.squeeze()
+
+        tempo, beat_frames = librosa.beat.beat_track(y=y, sr=sr)
+        if len(beat_frames) == 0:
+            return None
+        # tempo can be a scalar float or a 1-element numpy array depending on
+        # librosa version / input. Normalize to a plain float.
+        if isinstance(tempo, np.ndarray):
+            bpm = float(tempo.item()) if tempo.size == 1 else float(tempo[0])
+        else:
+            bpm = float(tempo)
+        beat_times = librosa.frames_to_time(beat_frames, sr=sr).tolist()
+        result = {
+            "bpm": bpm,
+            "beats": [round(t, 3) for t in beat_times],
+        }
+    except Exception as exc:  # noqa: BLE001 — librosa can fail on weird audio
+        print(f"beat analysis failed: {exc}")
+        return None
+
+    # Cache the result.
+    try:
+        cache_path.write_text(json.dumps(result))
+        _sidecar(cache_path).write_text(key)
+    except OSError:
+        pass  # caching is best-effort
+
+    return result
+
+
+def load_cached_beats(base_dir: Path, items: list[tuple[str, float]]) -> dict | None:
+    """Load the cached beat analysis for ``items`` if it's fresh, else None.
+
+    Use this to check whether beats are already available without re-analyzing;
+    call :func:`analyze_beats` when this returns None and you want to compute them.
+    """
+    if not items:
+        return None
+    key = _audio_strip_key(items)
+    cache_path = base_dir / "renders" / "beats.json"
+    if not _sidecar_matches(cache_path, key):
+        return None
+    try:
+        return json.loads(cache_path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def audio_items_from_plan(plan) -> list[tuple[str, float]]:
+    """Extract the audio track's segments as (clip_path, duration_seconds) pairs.
+
+    Returns an empty list when there's no audio track or it has no segments with
+    clips yet. The paths are absolute; durations are in seconds at each segment's
+    own fps."""
+    if not plan:
+        return []
+    track = plan.audio_track
+    if track is None:
+        return []
+    items = []
+    for seg in track.segments:
+        if seg.status == 'done' and seg.output_path:
+            items.append((seg.output_path, seg.duration_seconds))
+    return items
