@@ -2,9 +2,9 @@
 
 Holds project-wide settings: the generation resolution and the track layout —
 how many timeline rows (1-3) the project uses, plus the mirror-right option on
-the second track. The list of presets stays in ``app.py`` (single source of
-truth); this widget is handed the option labels to display and reports the
-user's choices back via its callbacks.
+the second video track and the optional audio track. The list of presets stays
+in ``app.py`` (single source of truth); this widget is handed the option labels
+to display and reports the user's choices back via its callbacks.
 
 Track-count changes are *validated* by app.py (shrinking below a non-empty
 track is refused); when that happens it calls :meth:`set_tracks` to snap the
@@ -15,7 +15,7 @@ from nicegui import ui
 
 
 class ProjectTab:
-    """Project settings panel — resolution dropdown, track count + mirror."""
+    """Project settings panel — resolution dropdown, track count + mirror + audio."""
 
     def __init__(
         self,
@@ -26,10 +26,12 @@ class ProjectTab:
         on_resolution_change=None,
         on_track_count_change=None,
         on_mirror_toggle=None,
+        on_audio_toggle=None,
     ) -> None:
         self._on_resolution_change_cb = on_resolution_change
         self._on_track_count_change_cb = on_track_count_change
         self._on_mirror_toggle_cb = on_mirror_toggle
+        self._on_audio_toggle_cb = on_audio_toggle
 
         with ui.column().classes('gap-2 w-full').style(
             'height: 100%; overflow-y: auto; padding: 10px'
@@ -66,6 +68,19 @@ class ProjectTab:
                 ).props('dense')
             self.mirror_row.visible = False
 
+            # The audio track is an extra trailing row holding audio-only
+            # segments (music, narration). Its clips are muxed into the final
+            # export; it never appears in the picture composite.
+            ui.label(
+                'An extra timeline row for audio-only segments — its clips are '
+                'mixed into the final video.'
+            ).classes('text-caption text-grey')
+            self.audio_switch = ui.switch(
+                'Audio track',
+                value=False,
+                on_change=self._emit_audio,
+            ).props('dense')
+
         # Setting these fires the handlers below; app.py guards redundant saves.
         self.resolution_select.on_value_change(self._emit_resolution)
         self.track_count_select.on_value_change(self._emit_track_count)
@@ -86,6 +101,10 @@ class ProjectTab:
         if self._on_mirror_toggle_cb is not None:
             self._on_mirror_toggle_cb(bool(e.value))
 
+    def _emit_audio(self, e) -> None:
+        if self._on_audio_toggle_cb is not None:
+            self._on_audio_toggle_cb(bool(e.value))
+
     @property
     def resolution_value(self):
         return self.resolution_select.value
@@ -94,10 +113,14 @@ class ProjectTab:
         """Reflect a stored resolution in the dropdown (e.g. on project load)."""
         self.resolution_select.value = label
 
-    def set_tracks(self, track_count: int, mirror_right: bool) -> None:
+    def set_tracks(self, track_count: int, mirror_right: bool,
+                   has_audio: bool | None = None) -> None:
         """Reflect the stored track layout (e.g. on project load, or to snap the
         controls back after app.py refused a change). Setting the values fires
-        the callbacks; app.py no-ops when they match what's stored."""
+        the callbacks; app.py no-ops when they match what's stored. ``has_audio``
+        is optional — pass None to leave the audio switch untouched."""
         self.track_count_select.value = track_count
         self.mirror_row.visible = track_count >= 2
         self.mirror_switch.value = bool(mirror_right) and track_count >= 2
+        if has_audio is not None:
+            self.audio_switch.value = bool(has_audio)

@@ -163,14 +163,16 @@ def _sha256_hex(path: Path) -> str:
 
 
 def save_clip(src: Path | str) -> Path:
-    """Store a rendered clip under a content-addressed name (<sha256>.mp4).
+    """Store a rendered clip under a content-addressed name (<sha256><ext>).
 
     Mirrors save_image(): identical renders map to the same file (no
     duplicate copies), and re-rendering a segment never overwrites an earlier
-    take — each distinct render simply gets its own hash-named file.
-    """
+    take — each distinct render simply gets its own hash-named file. The source
+    extension is preserved (video clips are .mp4; audio uploads keep their
+    .mp3/.wav/... suffix so players and ffmpeg see the right container)."""
     src = Path(src)
-    dest = project_dir() / "clips" / f"{_sha256_hex(src)}.mp4"
+    ext = src.suffix.lower() or '.mp4'
+    dest = project_dir() / "clips" / f"{_sha256_hex(src)}{ext}"
     if not dest.exists():
         shutil.copy2(src, dest)
     return dest

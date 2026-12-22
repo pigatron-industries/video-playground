@@ -13,10 +13,15 @@ def new_segment_id() -> str:
 # an integer frame count when creating or resizing segments.
 DEFAULT_FPS = 24.0
 
-# The most tracks the UI offers in project settings (1-3, default 1). The model
-# itself doesn't enforce a cap so hand-edited files still load; the Project tab
-# is where the limit lives.
+# The most *video* tracks the UI offers in project settings (1-3, default 1).
+# The model itself doesn't enforce a cap so hand-edited files still load; the
+# Project tab is where the limit lives. The optional audio track (kind='audio')
+# sits after the video tracks and doesn't count toward this cap.
 MAX_TRACKS = 3
+
+# File extensions the media panel treats as audio clips (stored alongside video
+# clips in clips/ with their original extension preserved).
+AUDIO_EXTS = {'.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac'}
 
 
 class Segment(BaseModel):
@@ -73,12 +78,17 @@ class Track(BaseModel):
     t=0 *within this track* (a segment's start is the sum of the durations before
     it here — see ``span_of``).
 
-    Tracks are positional, not named: index 0 is the main video, index 1 the
-    left/side video and index 2 the right/side video. Each track defines its own
-    segments independently — boundaries on one track need not line up with any
-    other."""
+    Video tracks are positional, not named: index 0 is the main video, index 1
+    the left/side video and index 2 the right/side video. Each track defines its
+    own segments independently — boundaries on one track need not line up with any
+    other. The optional audio track (``kind='audio'``) always sits after the
+    video tracks; its segments hold audio clips that are muxed into the final
+    render instead of composited as picture."""
 
     segments: list[Segment] = []
+    # 'video' rows are composited side by side; 'audio' rows contribute sound to
+    # the final export only (excluded from composite previews and slots).
+    kind: Literal["video", "audio"] = "video"
     # Only meaningful on the second track (index 1): when True, the right side
     # shows a horizontally flipped copy of this track's video instead of an
     # independent third track — so no third track is needed while mirroring.
@@ -145,6 +155,17 @@ class RenderPlan(BaseModel):
         """Total timeline length in seconds — the longest track. Tracks run
         independently, so the project lasts until its last-finishing track does."""
         return max((t.duration for t in self.tracks), default=0.0)
+
+    @property
+    def video_tracks(self) -> list[Track]:
+        """The picture tracks (kind='video'), in plan order — always the leading
+        rows; the optional audio track trails them."""
+        return [t for t in self.tracks if t.kind == 'video']
+
+    @property
+    def audio_track(self) -> Track | None:
+        """The optional audio track (the trailing kind='audio' row), or None."""
+        return next((t for t in self.tracks if t.kind == 'audio'), None)
 
     def find(self, seg_id: str | None) -> Segment | None:
         """The segment with this id anywhere across all tracks (segment ids are

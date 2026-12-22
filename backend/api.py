@@ -117,6 +117,9 @@ def concat_project() -> dict:
     missing = [s.id for t in plan.tracks for s in t.segments if s.status != "done"]
     if missing:
         raise HTTPException(400, f"Segments not yet rendered: {missing}")
+    if not any(t.segments for t in plan.video_tracks):
+        # An audio-only project has no picture to mux onto.
+        raise HTTPException(400, "The video tracks have no segments")
     final_path = concat_segments(plan)
     return {"output_path": str(final_path)}
 

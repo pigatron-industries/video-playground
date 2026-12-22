@@ -336,10 +336,15 @@ export default {
         ctx.restore();
       }
 
-      // Track label in the gutter (brighter when its track is selected).
+      // Track label in the gutter (brighter when its track is selected). The
+      // audio row (kind='audio', always trailing) gets its own label; video rows
+      // keep their positional names since they always lead the plan.
       ctx.textAlign = 'left';
       ctx.fillStyle = isSelTrack ? '#e6e6ea' : '#8b8b95';
-      ctx.fillText(TRACK_LABELS[tIdx] || ('Track ' + (tIdx + 1)), 8, top + SEG_H / 2 + 3);
+      const trackKind = (this.tracks[tIdx] || {}).kind;
+      const label = trackKind === 'audio' ? 'Audio'
+        : (TRACK_LABELS[tIdx] || ('Track ' + (tIdx + 1)));
+      ctx.fillText(label, 8, top + SEG_H / 2 + 3);
 
       const segs = this.layoutOf(tIdx);
       if (segs.length === 0) {
@@ -615,7 +620,11 @@ export default {
       try {
         data = JSON.parse(e.dataTransfer.getData('text/plain'));
       } catch (_) { /* not our payload — ignore */ }
-      if (!data || data.kind !== 'video' || !data.name || !target) return;
+      // Video and audio clips are both droppable; Python checks the kind
+      // against the target track — a video dropped on an audio segment has
+      // its sound extracted into a new audio clip instead of being refused.
+      if (!data || (data.kind !== 'video' && data.kind !== 'audio')
+          || !data.name || !target) return;
       this.emitClipDrop(target.track, target.id, String(data.name));
     },
 

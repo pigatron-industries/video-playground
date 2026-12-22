@@ -121,8 +121,10 @@ class SegmentTab:
                 # action toolbar; live render status stays visible below so it's
                 # readable from any tab.
                 with ui.tabs().classes('w-full') as self.inner_tabs:
-                    gen_tab = ui.tab('Generate')
-                    load_tab = ui.tab('Load')
+                    # Kept as attributes: audio segments hide the Generate tab
+                    # (no frames/prompt to render) and land on Load instead.
+                    self.gen_tab = gen_tab = ui.tab('Generate')
+                    self.load_tab = load_tab = ui.tab('Load')
                     edit_tab = ui.tab('Edit')
 
                 with ui.tab_panels(self.inner_tabs, value=gen_tab).classes('w-full'):
@@ -222,23 +224,29 @@ class SegmentTab:
                         self.clip_preview = ui.html('').classes('w-full')
                         self.clip_preview.visible = False
 
-                        # Upload a video directly as this segment's clip — the
-                        # alternative to generating one from frames on the other
-                        # tab. The uploader also accepts clips dragged in from
-                        # the Media tab, which reuse an already-stored file.
+                        # Upload a video (or audio, for audio-track segments)
+                        # directly as this segment's clip — the alternative to
+                        # generating one from frames on the other tab. The
+                        # uploader also accepts clips dragged in from the Media
+                        # tab, which reuse an already-stored file. app.py checks
+                        # the uploaded kind against the track's before assigning.
                         with self._build_media_drop_zone():
                             self.clip_upload = ui.upload(
-                                label='Video clip',
+                                label='Clip',
                                 auto_upload=True,
                                 on_upload=self._on_clip_upload,
-                            ).props('dense accept=.mp4,.mov,.m4v,.webm,.mkv,.avi').classes('w-full')
+                            ).props('dense accept=.mp4,.mov,.m4v,.webm,.mkv,.avi,'
+                                    '.mp3,.wav,.m4a,.aac,.ogg,.flac').classes('w-full')
 
                     # ---- Edit tab: rendering / editing info ---------------
                     with ui.tab_panel(edit_tab):
                         # Toolbar: per-segment edit actions. Mirror flips this
                         # segment's video horizontally (preview + composite);
                         # a mirror-right slot still shows its mirror image.
-                        with ui.row().classes('items-center w-full no-wrap').style('gap: 4px'):
+                        # Hidden for audio segments — sound has no orientation.
+                        with ui.row().classes('items-center w-full no-wrap').style(
+                            'gap: 4px'
+                        ) as self.mirror_row:
                             self.mirror_switch = ui.switch(
                                 'Mirror',
                                 value=False,
@@ -368,15 +376,22 @@ class SegmentTab:
         img.source = url
         img.visible = bool(url)
 
-    def _set_clip_preview(self, url: str | None, mirror: bool = False) -> None:
+    def _set_clip_preview(self, url: str | None, mirror: bool = False,
+                          kind: str = 'video') -> None:
         """Show the segment's current clip above the Load-tab uploader.
 
-        preload="metadata" makes the browser fetch just enough to paint the
-        first frame as a thumbnail — no full clip download (same trick as the
-        Media tab's video rows). Empty content when there's no clip, so a stale
-        preview can't linger (and stop loading) after switching segments. A
-        mirrored segment previews flipped, like everywhere else."""
-        if url:
+        Video clips get a first-frame thumbnail (preload="metadata" — no full
+        download, same trick as the Media tab's video rows); audio clips get a
+        native player instead, since there's no picture to show. Empty content
+        when there's no clip, so a stale preview can't linger (and stop loading)
+        after switching segments. A mirrored segment previews flipped, like
+        everywhere else."""
+        if url and kind == 'audio':
+            self.clip_preview.content = (
+                f'<audio controls src="{url}" '
+                f'style="width:100%; background:#1a1a1e; border-radius:4px"></audio>'
+            )
+        elif url:
             flip = 'transform:scaleX(-1);' if mirror else ''
             self.clip_preview.content = (
                 f'<video src="{url}" preload="metadata" muted playsinline '
@@ -393,9 +408,18 @@ class SegmentTab:
         Expected keys (all optional): ``prompt``,
         ``start_image_url``, ``end_image_url``, ``clip_url``, ``status_text``,
         ``generate_busy``, ``history_options`` ({path: label}),
-        ``show_start_copy``, ``show_end_copy``, ``duration``, ``mirror``.
+        ``show_start_copy``, ``show_end_copy``, ``duration``, ``mirror``,
+        ``kind`` ('video'/'audio' — the segment's track; audio segments hide
+        the Generate tab and the mirror switch).
         """
         self.panel.visible = True
+
+        # Audio-track segments have nothing to generate from (no frames, no
+        # prompt): hide that tab entirely and make sure Load is the visible one.
+        is_audio = view.get('kind') == 'audio'
+        self.gen_tab.visible = not is_audio
+        if is_audio and self.inner_tabs.value == self.gen_tab:
+            self.inner_tabs.value = self.load_tab
 
         self._fps = view.get('fps') or 24.0
         if view.get('duration') is not None:
@@ -411,7 +435,9 @@ class SegmentTab:
         # The Load tab's preview shows the segment's current clip (if any),
         # flipped when the segment is mirrored. Setting mirror_switch.value
         # fires on_value_change; app.py no-ops when it already matches.
-        self._set_clip_preview(view.get('clip_url'), bool(view.get('mirror')))
+        self._set_clip_preview(view.get('clip_url'), bool(view.get('mirror')),
+                               view.get('kind') or 'video')
+        self.mirror_row.visible = not is_audio
         self.mirror_switch.value = bool(view.get('mirror'))
         # Corner delete buttons only make sense when a frame is set; the copy
         # buttons only when there is something to copy.

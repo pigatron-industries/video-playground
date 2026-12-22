@@ -21,13 +21,14 @@ Page layout (three sections):
 import asyncio
 import json
 import shutil
+import subprocess
 import tempfile
 import time
 from pathlib import Path
 
 from nicegui import run, ui
 
-from backend.models import MAX_TRACKS, RenderPlan, Segment, Track
+from backend.models import AUDIO_EXTS, MAX_TRACKS, RenderPlan, Segment, Track
 from backend.plan_ops import (
     DEFAULT_DURATION,
     add_segment,
@@ -42,6 +43,7 @@ from backend.render import (
     composite_key,
     composite_path,
     concat_segments,
+    extract_audio_clip,
     render_composite,
 )
 from backend.storage import (
@@ -95,16 +97,21 @@ COMPOSITE_RETRY_AFTER_S = 15.0
 
 
 def set_track_count(plan: RenderPlan, count: int) -> str | None:
-    """Grow or shrink the plan to ``count`` tracks (clamped to 1..MAX_TRACKS).
+    """Grow or shrink the plan to ``count`` *video* tracks (clamped to
+    1..MAX_TRACKS). The optional audio track (if present) trails the video rows
+    and is untouched here — :func:`set_audio_track` owns it.
 
-    Growing appends empty tracks; shrinking drops trailing tracks only when they
-    are *empty* — segments would otherwise vanish silently. Returns an error
-    message when a non-empty track would be dropped, else None on success."""
+    Growing appends empty video tracks; shrinking drops trailing video tracks
+    only when they are *empty* — segments would otherwise vanish silently.
+    Returns an error message when a non-empty track would be dropped, else None
+    on success."""
     count = max(1, min(MAX_TRACKS, int(count)))
-    if count < len(plan.tracks):
+    audio = [t for t in plan.tracks if t.kind == 'audio']
+    video = [t for t in plan.tracks if t.kind == 'video']
+    if count < len(video):
         doomed = [
             i + count + 1  # 1-based position, for the message
-            for i, t in enumerate(plan.tracks[count:])
+            for i, t in enumerate(video[count:])
             if t.segments
         ]
         if doomed:
@@ -112,15 +119,55 @@ def set_track_count(plan: RenderPlan, count: int) -> str | None:
             return (f'Can’t reduce to {count} tracks — {labels} still '
                     f'{"has" if len(doomed) == 1 else "have"} segments. '
                     'Delete them first.')
-        del plan.tracks[count:]
-    while len(plan.tracks) < count:
-        plan.tracks.append(Track())
+        video = video[:count]
+    while len(video) < count:
+        video.append(Track())
+    # Video rows keep their leading positions; the audio row (if any) stays last.
+    plan.tracks = video + audio
+    return None
+
+
+def set_audio_track(plan: RenderPlan, enabled: bool) -> str | None:
+    """Add or remove the plan's trailing audio track (Project tab switch).
+
+    Removing an audio track that still holds segments is refused — they'd
+    vanish silently. Returns an error message when removal was refused, else
+    None on success."""
+    if enabled:
+        if plan.audio_track is None:
+            plan.tracks.append(Track(kind='audio'))
+        return None
+    audio = plan.audio_track
+    if audio is not None and audio.segments:
+        return ('Can’t remove the audio track — it still has segments. '
+                'Delete them first.')
+    if audio is not None:
+        plan.tracks.remove(audio)
     return None
 
 
 def mirror_flag(plan: RenderPlan) -> bool:
-    """The stored mirror-right flag (a property of the second track)."""
-    return bool(plan.tracks[1].mirror_right) if len(plan.tracks) > 1 else False
+    """The stored mirror-right flag (a property of the second *video* track)."""
+    video = plan.video_tracks
+    return bool(video[1].mirror_right) if len(video) > 1 else False
+
+
+def audio_flag(plan: RenderPlan) -> bool:
+    """Whether the project has an audio track (Project tab switch state)."""
+    return plan.audio_track is not None
+
+
+def _clip_kind(path: Path) -> str | None:
+    """'audio' / 'video' for a file in clips/, None for anything else — decides
+    how the Media panel labels a row. A video clip dropped on an audio segment
+    is allowed (its sound gets extracted); an audio clip on a video segment is
+    still refused, since there's no picture to strip out."""
+    ext = Path(path).suffix.lower()
+    if ext in AUDIO_EXTS:
+        return 'audio'
+    if ext in {'.mp4', '.mov', '.webm', '.mkv'}:
+        return 'video'
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -143,10 +190,15 @@ def all_segments(plan: RenderPlan) -> list[Segment]:
 
 
 def track_hidden(track_idx: int, plan: RenderPlan) -> bool:
-    """The right track (index 2) is redundant while the left track mirrors it —
-    keep it in the payload (so event indices stay aligned with plan tracks) but
-    hide its row."""
-    return track_idx == 2 and len(plan.tracks) > 1 and plan.tracks[1].mirror_right
+    """The right *video* track is redundant while the left one mirrors it — keep
+    it in the payload (so event indices stay aligned with plan tracks) but hide
+    its row. The audio track is never hidden."""
+    if track_idx >= len(plan.tracks) or plan.tracks[track_idx].kind != 'video':
+        return False
+    video = plan.video_tracks
+    # Hidden when this row is the third video track and mirror-right is on.
+    return (len(video) > 2 and video[2] is plan.tracks[track_idx]
+            and bool(video[1].mirror_right))
 
 
 def visible_track_indices(plan: RenderPlan) -> list[int]:
@@ -156,13 +208,14 @@ def visible_track_indices(plan: RenderPlan) -> list[int]:
 
 def tracks_payload(plan: RenderPlan) -> list[dict]:
     """RenderPlan -> the timeline widget's track format: one entry per track,
-    each ``{segments: [{id, duration}], hidden}``. Durations are sent as
+    each ``{segments: [{id, duration}], hidden, kind}``. Durations are sent as
     *seconds* (converted from each segment's stored frame count at its own fps):
     the canvas lays blocks out in pixels-per-second, so it needs seconds to get
-    block widths right."""
+    block widths right. ``kind`` ('video'/'audio') picks the row's label."""
     return [
         {
             'hidden': track_hidden(i, plan),
+            'kind': t.kind,
             'segments': [{'id': s.id, 'duration': s.duration_seconds} for s in t.segments],
         }
         for i, t in enumerate(plan.tracks)
@@ -196,14 +249,15 @@ def clip_url(seg: Segment) -> str | None:
 def compositor_slots(plan: RenderPlan | None) -> list[dict]:
     """RenderPlan -> the compositor widget's slot payload, in screen order.
 
-    Tracks are positional (0 Main, 1 Left, 2 Right — see models.Track), so the
-    slots run [Left, Main, Right]; a one-track project gets a single full-width
-    Main slot. With mirror-right on, the right slot is a flipped copy of the
-    left track's clips instead of an independent third track (the timeline
-    hides that row for the same reason). Each segment carries its clip URL
-    (null until rendered), render status and per-segment mirror flag so the
-    widget can show placeholders and flip individual clips."""
-    if not plan or not plan.tracks:
+    Video tracks are positional (0 Main, 1 Left, 2 Right — see models.Track), so
+    the slots run [Left, Main, Right]; a one-track project gets a single
+    full-width Main slot. With mirror-right on, the right slot is a flipped copy
+    of the left track's clips instead of an independent third track (the timeline
+    hides that row for the same reason). The audio track never gets a slot — it
+    contributes sound to the final export, not picture. Each segment carries its
+    clip URL (null until rendered), render status and per-segment mirror flag so
+    the widget can show placeholders and flip individual clips."""
+    if not plan or not plan.video_tracks:
         return []
 
     def seg_list(track: Track) -> list[dict]:
@@ -213,12 +267,13 @@ def compositor_slots(plan: RenderPlan | None) -> list[dict]:
             for s in track.segments
         ]
 
-    left = plan.tracks[1] if len(plan.tracks) >= 2 else None
-    right = plan.tracks[2] if len(plan.tracks) >= 3 and not mirror_flag(plan) else None
+    video = plan.video_tracks
+    left = video[1] if len(video) >= 2 else None
+    right = video[2] if len(video) >= 3 and not mirror_flag(plan) else None
     slots: list[dict] = []
     if left is not None:
         slots.append({'label': 'Left', 'mirror': False, 'segments': seg_list(left)})
-    slots.append({'label': 'Main', 'mirror': False, 'segments': seg_list(plan.tracks[0])})
+    slots.append({'label': 'Main', 'mirror': False, 'segments': seg_list(video[0])})
     if mirror_flag(plan):
         # Flipped copy of the left track — same clips, CSS-mirrored by the widget.
         slots.append({'label': 'Mirror', 'mirror': True, 'segments': seg_list(left)})
@@ -396,6 +451,7 @@ def build_page() -> None:
                                 on_resolution_change=lambda value: on_resolution_change(value),
                                 on_track_count_change=lambda count: on_track_count_change(count),
                                 on_mirror_toggle=lambda value: handle_mirror_toggle(value),
+                                on_audio_toggle=lambda value: handle_audio_toggle(value),
                             )
 
                 # top-right: tabbed panel — Preview / Render Queue / Media.
@@ -633,10 +689,16 @@ def build_page() -> None:
                 for i, p in enumerate(seg.history or [])
             }
             err = f' — {seg.error}' if seg.error else ''
+            # The segment's track kind: audio segments hide the Generate tab and
+            # mirror switch (see SegmentTab.set_segment).
+            plan = load_plan()
+            t_idx = plan.track_index_of(seg.id)
+            track_kind = plan.tracks[t_idx].kind if t_idx is not None else 'video'
             segment_widget.set_segment({
                 'range_text': range_text_for(seg),
                 'duration': seg.duration_seconds,
                 'fps': seg.fps,
+                'kind': track_kind,
                 'prompt': seg.prompt or '',
                 'start_image_url': _image_url(_image_name(seg.start_image_path)),
                 'end_image_url': _image_url(_image_name(seg.end_image_path)),
@@ -713,17 +775,17 @@ def build_page() -> None:
             image_counts, clip_counts = _media_usage_counts(load_plan())
             # Only real media files — skips macOS .DS_Store and other junk.
             image_exts = {'.png', '.jpg', '.jpeg', '.webp', '.gif'}
-            video_exts = {'.mp4', '.mov', '.webm', '.mkv'}
+
             items = [
                 {'kind': 'image', 'name': p.name,
                  'url': f'/api/projects/images/{p.name}', 'uses': image_counts.get(p.name, 0)}
                 for p in sorted((folder / 'images').glob('*'))
                 if p.is_file() and p.suffix.lower() in image_exts
             ] + [
-                {'kind': 'video', 'name': p.name,
+                {'kind': kind, 'name': p.name,
                  'url': f'/api/projects/clips/{p.name}', 'uses': clip_counts.get(p.name, 0)}
                 for p in sorted((folder / 'clips').glob('*'))
-                if p.is_file() and p.suffix.lower() in video_exts
+                if p.is_file() and (kind := _clip_kind(p)) is not None
             ]
             media_widget.set_items(items)
 
@@ -768,11 +830,23 @@ def build_page() -> None:
             cursor, and scrubbing shouldn't steal focus from what's edited."""
             compositor.seek(float(e.args['t']))
 
-        def on_clip_drop(e) -> None:
+        async def extract_audio_from(src: Path) -> str | None:
+            """Strip a video file's picture track and store just the sound as a
+            new audio clip in clips/ (content-addressed, so extracting the same
+            video twice reuses one file). Returns the stored path, or None when
+            ffmpeg finds no usable audio stream — that failure is notified here."""
+            try:
+                return str(await run.io_bound(extract_audio_clip, src))
+            except (subprocess.CalledProcessError, FileNotFoundError):
+                ui.notify('Couldn’t extract audio from that video.', type='negative')
+                return None
+
+        async def on_clip_drop(e) -> None:
             """A clip dragged from the Media tab onto a timeline block: point that
             segment at the already-stored file (no re-upload; the previous take
             moves to history like any other assignment), then select it so the
-            sidebar, thumbnail and preview all follow."""
+            sidebar, thumbnail and preview all follow. A video dropped on an
+            audio segment has its sound extracted into a new audio clip first."""
             if not is_open():
                 ui.notify('Open a project folder before adding clips.', type='warning')
                 return
@@ -785,15 +859,35 @@ def build_page() -> None:
             if not name or not clip_path.is_file():
                 ui.notify('That clip is no longer in the project.', type='negative')
                 return
+            # Kind rules: an audio clip can't stand in for picture, but a video
+            # dropped on an audio segment is fine — its sound gets extracted and
+            # stored as an audio clip instead.
+            plan = load_plan()
+            t_idx = plan.track_index_of(seg.id)
+            track_kind = plan.tracks[t_idx].kind if t_idx is not None else None
+            clip_kind = _clip_kind(clip_path)
+            if track_kind != clip_kind and \
+                    not (track_kind == 'audio' and clip_kind == 'video'):
+                ui.notify('That clip type doesn’t match this segment’s track.',
+                          type='warning')
+                return
             # A queued/in-flight render would overwrite the assignment when it lands.
             if seg.status in ('queued', 'rendering'):
                 ui.notify('Wait for this segment to finish rendering first.', type='warning')
                 return
+            stripped = False
+            if track_kind == 'audio' and clip_kind == 'video':
+                converted = await extract_audio_from(clip_path)
+                if converted is None:
+                    return  # no audio stream — already notified
+                clip_path = Path(converted)
+                stripped = True
             assign_clip(seg, str(clip_path))
             save_plan(load_plan())
             push_compositor(load_plan())  # the reused clip shows in the preview at once
             select(int(args.get('track', 0)), seg.id)
-            ui.notify("Reused as this segment's clip.", type='positive')
+            ui.notify('Audio extracted from that video.' if stripped
+                      else "Reused as this segment's clip.", type='positive')
 
         def on_tick(e) -> None:
             """Playback position reported by the compositor while it plays —
@@ -930,18 +1024,20 @@ def build_page() -> None:
             save_plan(plan)
 
         def on_track_count_change(count) -> None:
-            """Grow/shrink the project's tracks (Project tab dropdown). Shrinking
-            below a non-empty track is refused and the control snaps back."""
+            """Grow/shrink the project's *video* tracks (Project tab dropdown).
+            Shrinking below a non-empty track is refused and the control snaps
+            back; the audio row (if any) trails independently of this count."""
             if not is_open() or count is None:
                 return
             plan = load_plan()
-            if int(count) == len(plan.tracks):
+            n_video = len(plan.video_tracks)
+            if int(count) == n_video:
                 return
             err = set_track_count(plan, int(count))
             if err is not None:
                 ui.notify(err, type='warning')
                 # Snap the dropdown (and mirror row) back to what's stored.
-                project_widget.set_tracks(len(plan.tracks), mirror_flag(plan))
+                project_widget.set_tracks(n_video, mirror_flag(plan), audio_flag(plan))
                 return
             save_plan(plan)
             push_timeline(plan)
@@ -949,16 +1045,33 @@ def build_page() -> None:
             if state['sel_track'] is not None and state['sel_track'] >= len(plan.tracks):
                 select(None)
 
-        def handle_mirror_toggle(value: bool) -> None:
-            """Turn mirror-right on/off (Project tab switch — a property of the
-            second track). With it on, the right row is hidden: its video would
-            just be a flipped copy of the left one."""
+        def handle_audio_toggle(value: bool) -> None:
+            """Turn the audio track on/off (Project tab switch). Removing it with
+            segments still on it is refused and the switch snaps back."""
             if not is_open():
                 return
             plan = load_plan()
-            if len(plan.tracks) < 2 or mirror_flag(plan) == bool(value):
+            if audio_flag(plan) == bool(value):
                 return
-            plan.tracks[1].mirror_right = bool(value)
+            err = set_audio_track(plan, bool(value))
+            if err is not None:
+                ui.notify(err, type='warning')
+                project_widget.set_tracks(len(plan.video_tracks), mirror_flag(plan),
+                                          audio_flag(plan))
+                return
+            save_plan(plan)
+            push_timeline(plan)
+
+        def handle_mirror_toggle(value: bool) -> None:
+            """Turn mirror-right on/off (Project tab switch — a property of the
+            second *video* track). With it on, the right row is hidden: its video
+            would just be a flipped copy of the left one."""
+            if not is_open():
+                return
+            plan = load_plan()
+            if len(plan.video_tracks) < 2 or mirror_flag(plan) == bool(value):
+                return
+            plan.video_tracks[1].mirror_right = bool(value)
             save_plan(plan)
             push_timeline(plan)
             # The right row just appeared/disappeared — don't leave the selection
@@ -1007,17 +1120,37 @@ def build_page() -> None:
             if seg.status in ('queued', 'rendering'):
                 ui.notify('Wait for this segment to finish rendering first.', type='warning')
                 return
+            # Kind rules: an audio file can't stand in for picture, but a video
+            # uploaded to an audio segment is fine — its sound gets extracted and
+            # stored as an audio clip. Only known audio extensions count as
+            # audio; anything else stays a video-ish upload (and extracts too).
+            plan = load_plan()
+            t_idx = plan.track_index_of(seg.id)
+            is_audio_file = Path(e.name).suffix.lower() in AUDIO_EXTS
+            track_is_audio = t_idx is not None and plan.tracks[t_idx].kind == 'audio'
+            if t_idx is None or (not track_is_audio and is_audio_file):
+                ui.notify('That file type doesn’t match this segment’s track.',
+                          type='warning')
+                return
             suffix = Path(e.name).suffix.lower() or '.mp4'
+            stripped = False
             with tempfile.NamedTemporaryFile(prefix='clip-upload-', suffix=suffix) as tmp:
                 shutil.copyfileobj(e.content, tmp)
-                tmp.flush()  # save_clip reads the file from disk below
-                stored = await run.io_bound(save_clip, Path(tmp.name))
+                tmp.flush()  # save_clip / extract_audio_clip read it from disk below
+                if track_is_audio and not is_audio_file:
+                    stored = await extract_audio_from(Path(tmp.name))
+                    stripped = True
+                else:
+                    stored = await run.io_bound(save_clip, Path(tmp.name))
+                if stored is None:
+                    return  # extraction failed — already notified
             assign_clip(seg, str(stored))
             segment_widget.reset_upload('clip')
             save_plan(load_plan())
             push_compositor(load_plan())  # the new clip shows in the preview at once
             show_selection()
-            ui.notify("Uploaded as this segment's clip.", type='positive')
+            ui.notify('Uploaded — audio extracted.' if stripped
+                      else "Uploaded as this segment's clip.", type='positive')
 
         async def handle_media_drop() -> None:
             """A clip dragged from the Media tab onto the Load tab's uploader.
@@ -1039,9 +1172,18 @@ def build_page() -> None:
                 data = json.loads(payload) if payload else None
             except ValueError:
                 data = None
-            if not isinstance(data, dict) or data.get('kind') != 'video':
+            if not isinstance(data, dict) or data.get('kind') not in ('video', 'audio'):
                 # Not a Media-tab drag (e.g. an OS file drop — the uploader's own
                 # handling takes care of those), so stay out of the way.
+                return
+            # Kind rules: an audio clip can't stand in for picture, but a video
+            # dragged onto an audio segment is fine — its sound gets extracted.
+            plan = load_plan()
+            t_idx = plan.track_index_of(seg.id)
+            track_is_audio = t_idx is not None and plan.tracks[t_idx].kind == 'audio'
+            if t_idx is None or (not track_is_audio and data['kind'] == 'audio'):
+                ui.notify('That clip type doesn’t match this segment’s track.',
+                          type='warning')
                 return
             name = Path(str(data.get('name', ''))).name  # basename only — no traversal
             clip_path = active_folder() / 'clips' / name
@@ -1052,11 +1194,19 @@ def build_page() -> None:
             if seg.status in ('queued', 'rendering'):
                 ui.notify('Wait for this segment to finish rendering first.', type='warning')
                 return
+            stripped = False
+            if track_is_audio and data['kind'] == 'video':
+                converted = await extract_audio_from(clip_path)
+                if converted is None:
+                    return  # no audio stream — already notified
+                clip_path = Path(converted)
+                stripped = True
             assign_clip(seg, str(clip_path))
             save_plan(load_plan())
             push_compositor(load_plan())  # the reused clip shows in the preview at once
             show_selection()
-            ui.notify("Reused as this segment's clip.", type='positive')
+            ui.notify('Audio extracted from that video.' if stripped
+                      else "Reused as this segment's clip.", type='positive')
 
         def remove_frame(which: str) -> None:
             """Clear this segment's start/end frame slot and its uploader. Only the
@@ -1187,6 +1337,12 @@ def build_page() -> None:
             if seg is None:
                 ui.notify('That segment is not in the plan.', type='negative')
                 return
+            t_idx = plan.track_index_of(seg.id)
+            if t_idx is not None and plan.tracks[t_idx].kind == 'audio':
+                # Audio segments hold uploaded clips — there's nothing to generate.
+                ui.notify('Audio segments don’t generate video — upload a clip instead.',
+                          type='warning')
+                return
             if seg.status in ('queued', 'rendering'):
                 ui.notify('This segment is already generating.', type='warning')
                 return
@@ -1229,6 +1385,11 @@ def build_page() -> None:
             if not segments:
                 ui.notify('Nothing to concat — add a segment first.', type='warning')
                 return
+            if not any(t.segments for t in plan.video_tracks):
+                # An audio-only project has no picture to mux onto.
+                ui.notify('Nothing to concat — the video tracks have no segments.',
+                          type='warning')
+                return
             # A segment counts as ready when it has a finished clip; anything
             # else would concat as a gap.
             missing = [s.id for s in segments if s.status != 'done']
@@ -1264,7 +1425,8 @@ def build_page() -> None:
                 save_plan(plan)
                 res_label = DEFAULT_RESOLUTION_LABEL
             project_widget.set_resolution(res_label)
-            project_widget.set_tracks(len(plan.tracks), mirror_flag(plan))
+            project_widget.set_tracks(len(plan.video_tracks), mirror_flag(plan),
+                                      audio_flag(plan))
             push_timeline(plan)
             select(None)
             # A fresh project starts with the playhead at zero.

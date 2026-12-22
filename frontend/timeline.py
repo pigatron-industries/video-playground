@@ -17,9 +17,10 @@ class Timeline(Element, component='timeline.js'):
                  segment_thumbs=None, on_select=None, on_resize=None,
                  on_reorder=None, on_seek=None, on_clip_drop=None):
         super().__init__()
-        # One row per track: {segments: [{id, duration}], hidden}. Hidden rows
-        # (e.g. the right track while mirroring) stay in the list so the track
-        # indices carried by events keep pointing at the right plan track.
+        # One row per track: {segments: [{id, duration}], hidden, kind}. Hidden
+        # rows (e.g. the right video track while mirroring) stay in the list so
+        # the track indices carried by events keep pointing at the right plan
+        # track; ``kind`` ('video'/'audio') picks the row's label.
         self._props['tracks'] = tracks if tracks is not None else [{'segments': []}]
         self._props['segmentStatus'] = segment_status or {}    # segId -> status
         self._props['segmentPrompts'] = segment_prompts or {}  # segId -> has prompt

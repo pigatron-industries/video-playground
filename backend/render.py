@@ -2,12 +2,13 @@ import hashlib
 import json
 import os
 import subprocess
+import tempfile
 import threading
 import uuid
 from pathlib import Path
 
 from backend.models import DEFAULT_FPS, RenderPlan, Segment, Track
-from backend.storage import project_dir
+from backend.storage import project_dir, save_clip
 
 
 def _process_source_clip(segment: Segment, out_path: Path) -> None:
@@ -121,12 +122,43 @@ def probe_duration(video_path: Path | str) -> float | None:
         return None
 
 
+def extract_audio_clip(src: Path | str) -> Path:
+    """Strip the audio out of ``src`` and store it as an audio clip in clips/.
+
+    Used when a video file is assigned to an *audio* segment: instead of
+    rejecting the mismatch, the picture track is dropped (``-vn``) and the
+    sound kept. The result is encoded to AAC in an .m4a container — the same
+    shape the final mux produces — and saved content-addressed via save_clip,
+    so assigning the same video twice reuses one file. Raises
+    ``subprocess.CalledProcessError`` when ffmpeg can't read a stream (e.g. a
+    silent file with no audio at all), which callers surface as an error."""
+    src = Path(src)
+    with tempfile.NamedTemporaryFile(suffix='.m4a', delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(src), "-vn",
+             "-c:a", "aac", "-b:a", "192k", str(tmp_path)],
+            check=True, capture_output=True,
+        )
+        return save_clip(tmp_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 def concat_segments(plan: RenderPlan) -> Path:
+    """Concat every *video* track's segments into final.mp4, then mux the audio
+    track's clips (if any) in as the soundtrack.
+
+    Multi-track compositing is not wired up here yet — side video tracks are
+    stored but don't play; the audio track does contribute: its segments' clips
+    are concatenated (each trimmed to its segment length, resampled to a common
+    rate) into one audio bed and muxed onto the picture with -shortest."""
     clips_dir = project_dir() / "clips"
     concat_list = clips_dir / "concat.txt"
-    # Every segment contributes its own clip, main track first. (Multi-track
+    # Every video segment contributes its own clip, main track first. (Multi-track
     # compositing is not wired up yet — side tracks are stored but don't play.)
-    sources = [s.output_path for t in plan.tracks for s in t.segments]
+    sources = [s.output_path for t in plan.video_tracks for s in t.segments]
     concat_list.write_text("\n".join(f"file '{p}'" for p in sources))
 
     # The concat demuxer's stream-copy mode needs identical video parameters on
@@ -156,7 +188,61 @@ def concat_segments(plan: RenderPlan) -> Path:
          "-i", str(concat_list), *codec_args, str(final_path)],
         check=True, capture_output=True,
     )
+
+    audio_track = plan.audio_track
+    # (clip path, segment length in seconds): each clip is trimmed to its
+    # segment's slot so an over-long upload can't bleed into the next one.
+    audio_items = ([(s.output_path, s.duration_seconds) for s in audio_track.segments]
+                   if audio_track is not None else [])
+    if audio_items:
+        _mux_audio_bed(final_path, audio_items)
     return final_path
+
+
+def _audio_strip_key(items: list[tuple[str, float]]) -> str:
+    """Content key for an audio bed — the clip identities, their order and the
+    lengths they're trimmed to (a resized segment changes the bed)."""
+    material = [[Path(p).name, round(dur, 3)] for p, dur in items]
+    return hashlib.sha256(json.dumps(material).encode("utf-8")).hexdigest()[:16]
+
+
+def _mux_audio_bed(video_path: Path, audio_items: list[tuple[str, float]]) -> None:
+    """Concatenate the audio track's clips into one bed and mux it onto
+    ``video_path``.
+
+    Each clip is trimmed to its segment's length so the bed lines up with the
+    picture timeline; inputs are resampled to a common rate before concatenation
+    because uploaded clips can differ in codec/sample layout. The bed is cached
+    under renders/ keyed by clip identities + lengths, so an unchanged audio
+    track isn't re-encoded on every concat; -shortest trims whichever of
+    picture/sound runs longer."""
+    root = project_dir()
+    bed_path = root / "renders" / f"audio-{_audio_strip_key(audio_items)}.m4a"
+    if not bed_path.exists():
+        parts = []
+        for i, (clip, dur) in enumerate(audio_items):
+            parts.append(f"[{i}:a]atrim=end={dur:.3f},asetpts=PTS-STARTPTS,"
+                         f"aformat=sample_rates=48000:channel_layouts=stereo[a{i}]")
+        parts.append("".join(f"[a{i}]" for i in range(len(audio_items)))
+                     + f"concat=n={len(audio_items)}:v=0:a=1[out]")
+        args = ["ffmpeg", "-y"]
+        for clip, _dur in audio_items:
+            args += ["-i", str(clip)]
+        args += ["-filter_complex", ";".join(parts), "-map", "[out]",
+                 "-c:a", "aac", "-b:a", "192k"]
+        _run_ffmpeg_to(args, bed_path)
+
+    tmp = video_path.with_name(f".final-muxed-{os.getpid()}.mp4")
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(video_path), "-i", str(bed_path),
+             "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac",
+             "-shortest", str(tmp)],
+            check=True, capture_output=True,
+        )
+        os.replace(tmp, video_path)
+    finally:
+        tmp.unlink(missing_ok=True)  # a no-op once the rename succeeded
 
 
 # ---------------------------------------------------------------------------
@@ -211,11 +297,12 @@ def _run_ffmpeg_to(args: list[str], out_path: Path) -> None:
     so an interrupted render leaves the previous file (or nothing) behind, never
     a half-written one that 'exists' would otherwise treat as fresh.
 
-    The temp name keeps ffmpeg's .mp4 suffix on purpose: ffmpeg chooses the
+    The temp name keeps ffmpeg's output suffix on purpose: ffmpeg chooses the
     muxer from the output extension, and a bare '.part' fails with EINVAL
     (exit 234) before writing anything."""
     tmp = out_path.with_name(
-        f".{out_path.stem}.{os.getpid()}-{uuid.uuid4().hex[:8]}.part.mp4")
+        f".{out_path.stem}.{os.getpid()}-{uuid.uuid4().hex[:8]}.part"
+        f"{out_path.suffix or '.mp4'}")
     try:
         subprocess.run([*args, str(tmp)], check=True, capture_output=True)
         os.replace(tmp, out_path)
@@ -261,24 +348,27 @@ def composite_layout(plan: RenderPlan | None) -> list[dict] | None:
 
     Mirrors the live compositor's slot order ([Left, Main, Right], with a
     flipped copy of Left replacing Right while mirror-right is on), but only
-    reports a layout when *every* visible track has segments and all of them are
-    done with clips — a partially rendered plan keeps using the live preview.
-    Each entry is {'track': plan track index, 'mirror': bool}; a mirror slot
-    reuses its source track's strip (flipped during assembly instead)."""
-    if not plan or not plan.tracks:
+    reports a layout when *every* visible video track has segments and all of
+    them are done with clips — a partially rendered plan keeps using the live
+    preview. The audio track never gets a slot (it contributes sound, not
+    picture). Each entry is {'track': plan track index, 'mirror': bool}; a
+    mirror slot reuses its source track's strip (flipped during assembly
+    instead)."""
+    if not plan or not plan.video_tracks:
         return None
 
     def ready(track: Track | None) -> bool:
         return (track is not None and bool(track.segments)
                 and all(s.status == "done" and s.output_path for s in track.segments))
 
-    mirror = len(plan.tracks) > 1 and bool(plan.tracks[1].mirror_right)
-    left = plan.tracks[1] if len(plan.tracks) >= 2 else None
-    right = plan.tracks[2] if len(plan.tracks) >= 3 and not mirror else None
+    vt = plan.video_tracks  # kind='video' rows only, in plan order
+    mirror = len(vt) > 1 and bool(vt[1].mirror_right)
+    left = vt[1] if len(vt) >= 2 else None
+    right = vt[2] if len(vt) >= 3 and not mirror else None
 
     # Everything with a visible slot must be ready; the mirrored-over right
     # track is ignored (the timeline hides that row for the same reason).
-    checks = [plan.tracks[0]]
+    checks = [vt[0]]
     if left is not None:
         checks.append(left)
     if right is not None:
@@ -286,14 +376,19 @@ def composite_layout(plan: RenderPlan | None) -> list[dict] | None:
     if not all(ready(t) for t in checks):
         return None
 
+    # Slot 'track' values are *plan* indices (the strips and the key look tracks
+    # up by position in plan.tracks), so map back from the video-only view.
+    def plan_idx(track: Track) -> int:
+        return plan.tracks.index(track)
+
     slots: list[dict] = []
     if left is not None:
-        slots.append({"track": 1, "mirror": False})
-    slots.append({"track": 0, "mirror": False})
+        slots.append({"track": plan_idx(left), "mirror": False})
+    slots.append({"track": plan_idx(vt[0]), "mirror": False})
     if mirror:
-        slots.append({"track": 1, "mirror": True})
+        slots.append({"track": plan_idx(left), "mirror": True})
     elif right is not None:
-        slots.append({"track": 2, "mirror": False})
+        slots.append({"track": plan_idx(right), "mirror": False})
     return slots
 
 
