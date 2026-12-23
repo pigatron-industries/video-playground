@@ -698,11 +698,6 @@ export default {
 
       // OS file drag from Finder (or XnViewMP, etc.) — upload the first file, then emit 'filedrop'.
       if (this.isFileDrag(e)) {
-        console.log('file drop detected', {
-          types: Array.from((e.dataTransfer && e.dataTransfer.types) || []),
-          files: e.dataTransfer ? e.dataTransfer.files : null,
-          uriList: e.dataTransfer ? e.dataTransfer.getData('text/uri-list') : null,
-        });
         const files = e.dataTransfer && e.dataTransfer.files;
         
         // Some apps (like XnViewMP) send text/uri-list but no File objects.
@@ -719,7 +714,6 @@ export default {
               if (path.startsWith('localhost/')) {
                 path = '/' + path.slice('localhost/'.length);
               }
-              console.log('fetching from URI:', path);
               // The server needs to read this file directly from the filesystem.
               // We'll POST it to a new endpoint that accepts a file path.
               fetch('/api/projects/files/from-path', {
