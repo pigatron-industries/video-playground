@@ -8,6 +8,7 @@ only happens when clips or durations change.
 
 import hashlib
 import json
+import statistics
 import subprocess
 from pathlib import Path
 
@@ -158,6 +159,29 @@ def load_cached_beats(base_dir: Path, items: list[tuple[str, float]]) -> dict | 
         return json.loads(cache_path.read_text())
     except (OSError, json.JSONDecodeError):
         return None
+
+
+def beat_snapped_duration(beats: list[float], start: float, n_beats: int = 4) -> float | None:
+    """Duration for a new segment starting at ``start`` that spans ``n_beats`` beats.
+
+    The end is locked to the nearest detected beat, so with evenly spaced beats
+    and an on-grid start this is exactly ``n_beats`` intervals; otherwise it's
+    the closest span that still ends on a beat. Returns None when there aren't
+    enough beats to work with (caller falls back to its default duration)."""
+    if not beats or len(beats) < 2:
+        return None
+    # Median inter-beat interval — robust against a stray detection glitch.
+    gaps = [b - a for a, b in zip(beats, beats[1:]) if b > a]
+    if not gaps:
+        return None
+    interval = statistics.median(gaps)
+    target_end = start + n_beats * interval
+    end = min(beats, key=lambda b: abs(b - target_end))
+    duration = end - start
+    # Degenerate case (start past the last beat): fall back to pure intervals.
+    if duration < 0.1:
+        duration = n_beats * interval
+    return round(duration, 3)
 
 
 def audio_items_from_plan(plan) -> list[tuple[str, float]]:

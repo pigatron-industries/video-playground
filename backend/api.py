@@ -4,7 +4,7 @@ from fastapi.responses import FileResponse
 from backend.models import OpenProjectRequest, RenderPlan, Segment
 from backend.queue import render_queue
 from backend.render import concat_segments
-from backend.storage import active_folder, load_plan, project_dir, save_image, save_plan, set_active_folder
+from backend.storage import active_folder, load_plan, project_dir, save_clip, save_image, save_plan, set_active_folder
 
 router = APIRouter()
 
@@ -65,6 +65,46 @@ def get_image(filename: str) -> FileResponse:
 # backend/generate.py into clips/, played in the preview window once a
 # segment's status is "done".
 # ---------------------------------------------------------------------------
+@router.post("/projects/files")
+async def upload_project_file(file: UploadFile) -> dict:
+    """Store a file dropped from the OS (Finder) into clips/ under its
+    content-addressed name. Returns the stored filename so the client can emit
+    'filedrop' and Python can assign it to the target segment."""
+    if not active_folder():
+        raise HTTPException(400, "No project folder open")
+    data = await file.read()
+    # Write to a temp file, then save_clip content-addresses it.
+    import tempfile
+    from pathlib import Path
+    suffix = Path(file.filename or '').suffix.lower() or '.mp4'
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+        tmp.write(data)
+        tmp_path = Path(tmp.name)
+    try:
+        dest = save_clip(tmp_path)
+        return {"name": dest.name}
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+@router.post("/projects/files/from-path")
+async def upload_project_file_from_path(req: dict) -> dict:
+    """Store a file from an absolute filesystem path (sent by apps like XnViewMP
+    that drag with text/uri-list instead of File objects). The path is read
+    directly and stored content-addressed in clips/."""
+    if not active_folder():
+        raise HTTPException(400, "No project folder open")
+    path_str = req.get('path')
+    if not path_str:
+        raise HTTPException(400, "Missing 'path' in request body")
+    from pathlib import Path
+    src_path = Path(path_str)
+    if not src_path.is_file():
+        raise HTTPException(404, f"File not found: {path_str}")
+    dest = save_clip(src_path)
+    return {"name": dest.name}
+
+
 @router.get("/projects/clips/{filename}")
 def get_clip(filename: str) -> FileResponse:
     path = project_dir() / "clips" / filename

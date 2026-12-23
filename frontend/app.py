@@ -47,7 +47,8 @@ from backend.render import (
     probe_duration,
     render_composite,
 )
-from backend.beats import analyze_beats, audio_items_from_plan, load_cached_beats
+from backend.beats import (analyze_beats, audio_items_from_plan, beat_snapped_duration,
+                           load_cached_beats)
 from backend.storage import (
     active_folder,
     load_plan,
@@ -410,6 +411,8 @@ def build_page() -> None:
             'comp_rendering': False,
             'comp_retry_after': 0.0,
             'badge_text': None,  # last mode badge text pushed (dedupe)
+            'snap_beats': False,     # beat snapping for edge-resize (toolbar toggle)
+            'beats': None,           # beats currently on the ruler ({bpm, beats} | None)
         }
 
         def is_open() -> bool:
@@ -430,7 +433,7 @@ def build_page() -> None:
                 ui.space()
                 ui.button('Open Project', icon='folder_open', on_click=lambda: open_project()).props('outline')
                 ui.button('Save', icon='save', on_click=lambda: do_save())
-                ui.button('Concat Final Video', icon='movie', on_click=lambda: concat_final())
+                ui.button('Render', icon='movie', on_click=lambda: concat_final())
 
             # ---- top: editor form (left) + preview window (right) --------
             with ui.row().classes('w-full no-wrap').style(
@@ -531,6 +534,12 @@ def build_page() -> None:
                     'Delete', icon='delete',
                     on_click=lambda: delete_selected_segment(),
                 ).props('dense outlined dark')
+                # Beat snapping: while on, dragging a segment's right edge locks
+                # it to the nearest beat (needs beats analyzed — see push_beats).
+                snap_beats_btn = ui.button(
+                    'Snap to Beat', icon='music_note',
+                    on_click=lambda: toggle_snap_to_beat(),
+                ).props('dense outlined dark')
                 ui.space()
                 total_label = ui.label('Total 0.0s').classes('text-caption text-grey')
 
@@ -551,6 +560,24 @@ def build_page() -> None:
                 f'height: {timeline_height(n)}px; flex-shrink: 0; overflow: hidden; '
                 'border-top: 1px solid #34343c; background:#1a1a1e'
             )
+
+        def push_beats(beats) -> None:
+            """Push beat markers to the timeline ruler and remember them — the
+            Snap to Beat toggle uses this for its hint, and Insert uses the beat
+            times to size new segments (4 beats when snapping is on)."""
+            state['beats'] = beats if (beats and beats.get('beats')) else None
+            timeline.set_beats(beats)
+
+        def toggle_snap_to_beat() -> None:
+            """Flip beat snapping for edge-resize (timeline toolbar button)."""
+            state['snap_beats'] = not state['snap_beats']
+            on = state['snap_beats']
+            timeline.set_snap_to_beat(on)
+            snap_beats_btn.props('dense unelevated dark color=cyan' if on
+                                 else 'dense outlined dark')
+            if on and not state['beats']:
+                ui.notify('No beats yet — analyze the audio track first '
+                          '(select an audio segment → Load tab).', type='info')
 
         # ------------------------------------------------------------------
         # State helpers
@@ -923,6 +950,54 @@ def build_page() -> None:
             ui.notify('Audio extracted from that video.' if stripped
                       else "Reused as this segment's clip.", type='positive')
 
+        async def on_file_drop(e) -> None:
+            """A file dropped from Finder onto a timeline block: the client already
+            uploaded it via /api/projects/files and stored it content-addressed in
+            clips/. This handler applies the same kind rules as on_clip_drop (video
+            → audio segment extracts sound; audio can't stand in for picture), then
+            assigns the clip and selects the segment."""
+            if not is_open():
+                ui.notify('Open a project folder before adding clips.', type='warning')
+                return
+            args = e.args or {}
+            seg = find_segment(args.get('id'))
+            if seg is None:
+                return  # stale id — the segment went away mid-drag
+            name = Path(str(args.get('name', ''))).name  # basename only — no traversal
+            clip_path = active_folder() / 'clips' / name
+            if not name or not clip_path.is_file():
+                ui.notify('That file is no longer in the project.', type='negative')
+                return
+            # Kind rules: an audio clip can't stand in for picture, but a video
+            # dropped on an audio segment is fine — its sound gets extracted and
+            # stored as an audio clip instead.
+            plan = load_plan()
+            t_idx = plan.track_index_of(seg.id)
+            track_kind = plan.tracks[t_idx].kind if t_idx is not None else None
+            clip_kind = _clip_kind(clip_path)
+            if track_kind != clip_kind and \
+                    not (track_kind == 'audio' and clip_kind == 'video'):
+                ui.notify('That file type doesn’t match this segment’s track.',
+                          type='warning')
+                return
+            # A queued/in-flight render would overwrite the assignment when it lands.
+            if seg.status in ('queued', 'rendering'):
+                ui.notify('Wait for this segment to finish rendering first.', type='negative')
+                return
+            stripped = False
+            if track_kind == 'audio' and clip_kind == 'video':
+                converted = await extract_audio_from(clip_path)
+                if converted is None:
+                    return  # no audio stream — already notified
+                clip_path = Path(converted)
+                stripped = True
+            assign_clip(seg, str(clip_path))
+            save_plan(load_plan())
+            push_compositor(load_plan())  # the new clip shows in the preview at once
+            select(int(args.get('track', 0)), seg.id)
+            ui.notify('Audio extracted from that video.' if stripped
+                      else "Dropped file assigned as this segment's clip.", type='positive')
+
         def on_tick(e) -> None:
             """Playback position reported by the compositor while it plays —
             keep the timeline playhead in step with it."""
@@ -933,6 +1008,7 @@ def build_page() -> None:
         timeline.on('reorder', on_reorder)
         timeline.on('seek', on_seek)
         timeline.on('clipdrop', on_clip_drop)
+        timeline.on('filedrop', on_file_drop)
         compositor.on('tick', on_tick)
 
         # ------------------------------------------------------------------
@@ -1118,7 +1194,7 @@ def build_page() -> None:
             # Check cache first — fast path.
             cached = load_cached_beats(base, items)
             if cached is not None:
-                timeline.set_beats(cached)
+                push_beats(cached)
                 ui.notify(f'Beats loaded from cache ({len(cached["beats"])} beats, '
                           f'{cached["bpm"]:.0f} BPM).', type='positive')
                 return
@@ -1134,10 +1210,10 @@ def build_page() -> None:
 
             if result is None:
                 ui.notify('No beats detected in the audio.', type='warning')
-                timeline.set_beats(None)
+                push_beats(None)
                 return
 
-            timeline.set_beats(result)
+            push_beats(result)
             ui.notify(f'Detected {len(result["beats"])} beats at {result["bpm"]:.0f} BPM.',
                       type='positive')
 
@@ -1168,7 +1244,7 @@ def build_page() -> None:
                 # An audio-track change invalidates any beats on the ruler.
                 t_idx = plan.track_index_of(seg.id)
                 if t_idx is not None and plan.tracks[t_idx].kind == 'audio':
-                    timeline.set_beats(None)
+                    push_beats(None)
                 ui.notify(f'Segment expanded to {full:.1f}s.', type='positive')
             segment_widget.set_duration(seg.duration_seconds)
 
@@ -1381,7 +1457,9 @@ def build_page() -> None:
         def insert_segment() -> None:
             """Insert a fresh segment on the *selected* track: before the selected
             one when there is one, otherwise at that track's end. With no track
-            selected it goes to the main track."""
+            selected it goes to the main track. When beat snapping is on and beats
+            are loaded, the new segment spans exactly 4 beats instead of the
+            default duration."""
             if not is_open():
                 ui.notify('Open a project folder first.', type='warning')
                 return
@@ -1390,17 +1468,31 @@ def build_page() -> None:
             if t_idx is None or not (0 <= t_idx < len(plan.tracks)):
                 t_idx = 0
             seg = current_segment()
-            new_seg = add_segment(plan, t_idx, seg.id if seg else None, DEFAULT_DURATION)
+            before_id = seg.id if seg else None
+
+            # Beat-snapped length: the insertion boundary's start time is the sum
+            # of the durations before it on this track (segments run end-to-end).
+            duration = DEFAULT_DURATION
+            beats = state.get('beats')
+            if state['snap_beats'] and beats:
+                track = plan.tracks[t_idx]
+                idx = track.index_of(before_id) if before_id else len(track.segments)
+                if idx is None:  # stale selection — add_segment will report it
+                    idx = len(track.segments)
+                start = sum(s.duration_seconds for s in track.segments[:idx])
+                snapped = beat_snapped_duration(beats['beats'], start)
+                if snapped is not None:
+                    duration = snapped
+
+            new_seg = add_segment(plan, t_idx, before_id, duration)
             if new_seg is None:
                 ui.notify('That segment no longer exists on the timeline.', type='negative')
                 return
             save_plan(plan)
             push_timeline(plan)
             select(t_idx, new_seg.id)
-            if seg is not None:
-                ui.notify(f'Inserted a {DEFAULT_DURATION:.0f}s segment before the selected one.', type='positive')
-            else:
-                ui.notify(f'Added a {DEFAULT_DURATION:.0f}s segment at the end of this track.', type='positive')
+            where = 'before the selected one' if seg is not None else 'at the end of this track'
+            ui.notify(f'Inserted a {duration:.1f}s segment {where}.', type='positive')
 
         def delete_selected_segment() -> None:
             """Delete the selected segment; later segments *on its track* move back
@@ -1548,7 +1640,7 @@ def build_page() -> None:
             if items and base is not None:
                 cached = load_cached_beats(base, items)
                 if cached is not None:
-                    timeline.set_beats(cached)
+                    push_beats(cached)
 
         async def open_project() -> None:
             # Server-side folder dialog (see path_picker.py) — the browser can't

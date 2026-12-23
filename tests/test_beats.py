@@ -9,6 +9,7 @@ from backend.beats import (
     _audio_strip_key,
     analyze_beats,
     audio_items_from_plan,
+    beat_snapped_duration,
     load_cached_beats,
 )
 from backend.models import RenderPlan, Segment, Track
@@ -98,6 +99,54 @@ def test_analyze_beats_no_items(tmp_path: Path) -> None:
     """Empty items list → None."""
     (tmp_path / 'renders').mkdir()
     assert analyze_beats([], tmp_path) is None
+
+
+# ---- beat_snapped_duration -------------------------------------------------
+
+def test_beat_snapped_duration_on_grid() -> None:
+    """Evenly spaced beats, start on a beat → exactly 4 intervals."""
+    # 120 BPM: beats every 0.5s.
+    beats = [i * 0.5 for i in range(20)]
+    assert beat_snapped_duration(beats, 0.0) == pytest.approx(2.0)
+    assert beat_snapped_duration(beats, 3.0) == pytest.approx(2.0)
+
+
+def test_beat_snapped_duration_off_grid_ends_on_beat() -> None:
+    """Start between beats → duration ends on the nearest beat to start+4 intervals."""
+    beats = [i * 0.5 for i in range(20)]
+    dur = beat_snapped_duration(beats, 0.13)
+    # target end = 0.13 + 2.0 = 2.13 → nearest beat is 2.0 (d=0.13) vs 2.5 (d=0.37).
+    assert dur == pytest.approx(1.87)
+    assert any(abs(b - (0.13 + dur)) < 1e-6 for b in beats)
+
+
+def test_beat_snapped_duration_uneven_beats() -> None:
+    """Median gap drives the target span; end still locks to a detected beat."""
+    # Mostly 0.5s gaps with one glitchy short gap.
+    beats = [0.0, 0.5, 1.0, 1.2, 1.7, 2.2, 2.7]
+    dur = beat_snapped_duration(beats, 0.0)
+    # Median gap is 0.5 → target end 2.0; nearest beat to 2.0 is 1.7 or 2.2?
+    # |2.0-1.7|=0.3, |2.0-2.2|=0.2 → locks to 2.2.
+    assert dur == pytest.approx(2.2)
+
+
+def test_beat_snapped_duration_past_last_beat() -> None:
+    """Start beyond the last beat → falls back to n × median interval."""
+    beats = [0.0, 0.5, 1.0]
+    assert beat_snapped_duration(beats, 10.0) == pytest.approx(2.0)
+
+
+def test_beat_snapped_duration_too_few_beats() -> None:
+    """Fewer than two beats (or no gaps) → None so the caller can fall back."""
+    assert beat_snapped_duration([], 0.0) is None
+    assert beat_snapped_duration([1.0], 0.0) is None
+    assert beat_snapped_duration([1.0, 1.0, 1.0], 0.0) is None
+
+
+def test_beat_snapped_duration_custom_count() -> None:
+    """n_beats scales the span."""
+    beats = [i * 0.5 for i in range(20)]
+    assert beat_snapped_duration(beats, 0.0, n_beats=8) == pytest.approx(4.0)
 
 
 # Integration test with real audio — skipped unless a fixture file exists.

@@ -15,7 +15,7 @@ def timeline_height(visible_tracks: int) -> int:
 class Timeline(Element, component='timeline.js'):
     def __init__(self, *, tracks=None, segment_status=None, segment_prompts=None,
                  segment_thumbs=None, beats=None, on_select=None, on_resize=None,
-                 on_reorder=None, on_seek=None, on_clip_drop=None):
+                 on_reorder=None, on_seek=None, on_clip_drop=None, on_file_drop=None):
         super().__init__()
         # One row per track: {segments: [{id, duration}], hidden, kind}. Hidden
         # rows (e.g. the right video track while mirroring) stay in the list so
@@ -26,6 +26,7 @@ class Timeline(Element, component='timeline.js'):
         self._props['segmentPrompts'] = segment_prompts or {}  # segId -> has prompt
         self._props['segmentThumbs'] = segment_thumbs or {}    # segId -> clip URL
         self._props['beats'] = beats                           # {bpm, beats: [t,...]} | None
+        self._props['snapToBeat'] = False                      # snap resize edges to beats
         self._props['selected'] = None                         # {'track': int, 'id': str|None} | None
         self._props['cursor'] = None                           # playhead time (s) | None
         if on_select:
@@ -38,6 +39,8 @@ class Timeline(Element, component='timeline.js'):
             self.on('seek', on_seek)        # e.args = {'t': float} — ruler scrub
         if on_clip_drop:
             self.on('clipdrop', on_clip_drop)  # e.args = {'track': int, 'id': str, 'name': str}
+        if on_file_drop:
+            self.on('filedrop', on_file_drop)  # e.args = {'track': int, 'id': str, 'name': str}
 
     def load(self, tracks, statuses, prompts, thumbs=None):
         """Replace everything in one round trip."""
@@ -97,4 +100,10 @@ class Timeline(Element, component='timeline.js'):
         """Push beat markers to the ruler. ``beats`` is ``{bpm, beats: [t,...]}``
         or None to clear them."""
         self._props['beats'] = beats
+        self.update()
+
+    def set_snap_to_beat(self, enabled: bool):
+        """Turn beat snapping on/off. While on, dragging a segment's right edge
+        locks it to the nearest beat within the snap radius (see timeline.js)."""
+        self._props['snapToBeat'] = bool(enabled)
         self.update()

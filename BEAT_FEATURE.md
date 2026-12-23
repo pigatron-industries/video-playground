@@ -24,7 +24,7 @@ Added beat detection to the audio track using librosa. The feature analyzes the 
 - **API**: `timeline.set_beats(beats)` pushes markers to the widget.
 
 ### UI (`frontend/project_tab.py` + `app.py`)
-- **"Analyze Beats" button** in the Project tab, visible only when an audio track exists.
+- **"Analyze Beats" button** in the Segment tab → Load tab, visible only when an audio segment is selected.
 - **Handler** (`analyze_project_beats`):
   - Checks cache first (fast path).
   - Runs librosa analysis in a background thread via `run.io_bound`.
@@ -41,14 +41,43 @@ Librosa pulls in: scipy, soundfile, numba, scikit-learn, pooch, and others (~150
 ## Usage
 1. Enable the audio track in the Project tab.
 2. Add rendered audio clips to the audio track (drag from Media tab or upload).
-3. Click "Analyze Beats" in the Project tab.
+3. Click "Analyze Beats" in the Segment tab → Load tab (select an audio segment first).
 4. Beat markers appear on the timeline ruler with a BPM label.
 5. Results are cached until the audio bed changes (clip swap, resize, reorder).
+6. Toggle "Snap to Beat" in the timeline toolbar; dragging a segment's right edge then locks it to the nearest beat.
 
-## Future Work (Phase 2)
-- **Snapping**: Feed beat times into the resize/reorder snap logic (`boundsOf`) so segment boundaries can snap to beats.
+## Future Work
 - **Downbeat detection**: Use librosa's `librosa.beat.plp` for actual downbeat estimation instead of the every-4th-beat heuristic.
 - **Waveform display**: Draw the audio waveform on the audio track row (mentioned in README TODOs).
+- **Reorder snapping**: Snap drag-reorder slot boundaries to beats too (currently only edge-resize snaps).
+
+## Phase 2: Snap to Beat (done)
+- **"Snap to Beat" toggle** in the timeline toolbar (next to Duplicate/Insert/Delete);
+  highlighted cyan while active. Turning it on with no beats analyzed shows a hint
+  pointing at the Analyze Beats button.
+- **Client-side snapping** (`timeline.js`): dragging a segment's right edge locks it
+  to the nearest beat within `SNAP_TOL_PX` (12 px ≈ 0.3 s at PPS=40). The scan uses
+  the sorted beat list and stops early once past the tolerance window. Snapped
+  durations keep full precision — the usual 0.1 s rounding would pull them off the beat.
+- **Visual feedback**: while resizing with snapping on, a dashed cyan line marks the
+  edge when it's locked to a beat.
+- **Server side** (`app.py`): `toggle_snap_to_beat()` flips per-page state and pushes
+  the `snapToBeat` prop via `Timeline.set_snap_to_beat()`; all ruler-beat updates now
+  go through `push_beats()`, which also tracks whether beats are loaded for the hint.
+- The settled duration still passes through `resize_segment()`'s frame quantization,
+  so a snapped boundary can be off by at most one frame (<0.04 s) — unavoidable since
+  durations are stored as integer frames.
+- **Insert with snapping**: when "Snap to Beat" is on and beats are loaded, clicking
+  Insert adds a segment spanning exactly 4 beats instead of the 5 s default. The end
+  locks to the nearest detected beat (`beat_snapped_duration()` in `backend/beats.py`,
+  using the median inter-beat interval so a stray detection glitch can't skew it);
+  with evenly spaced beats and an on-grid start that's exactly 4 intervals.
+
+## Phase 3: Finder file drops (done)
+- **Drag any file from Finder** onto a timeline segment to assign it as that segment's clip.
+- The client uploads the first dropped file via `POST /api/projects/files`, which stores it content-addressed in `clips/` and returns the filename.
+- The widget then emits a `'filedrop'` event; Python applies the same kind rules as Media-tab drops (video → audio segment extracts sound, audio can't stand in for picture), assigns the clip, selects the segment, and notifies.
+- Visual feedback: the target block gets the same dashed highlight during the drag as Media-tab clips do.
 
 ## Testing
 - Unit tests for cache logic, key generation, and plan extraction (`tests/test_beats.py`).

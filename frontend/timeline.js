@@ -11,7 +11,8 @@
 // time in seconds (or null to hide it) — dragging the ruler band moves it
 // locally and emits 'seek' (throttled while dragging, always on release).
 // Events out: 'select' ({track, id}), 'resize' ({track, id, duration}),
-// 'reorder' ({track, from, to}), 'seek' ({t}), 'clipdrop' ({track, id, name}).
+// 'reorder' ({track, from, to}), 'seek' ({t}), 'clipdrop' ({track, id, name}),
+// 'filedrop' ({track, id, name}).
 // Continuous mousemove while dragging stays local to the widget; only settled
 // actions (mouseup after a drag, clicking) emit events — seeks are the
 // exception, streamed so the compositor preview can follow the scrub.
@@ -23,6 +24,7 @@ const SEG_TOP = 56;      // top of the first row
 const SEG_H = 64;
 const ROW_GAP = 12;      // vertical gap between rows
 const EDGE_TOL = 10;      // grab tolerance (px) for a segment's right edge
+const SNAP_TOL_PX = 12;   // beat-snap radius (px): edges within this of a beat lock to it
 const MIN_DURATION = 0.5; // keep in sync with backend/plan_ops.py
 const MIN_VISIBLE = 30;   // the ruler always spans at least this many seconds
 const TAIL_PAD = 20;      // empty room after the last segment (seconds)
@@ -63,6 +65,7 @@ export default {
     segmentPrompts: { type: Object, default: () => ({}) }, // segment id -> has prompt
     segmentThumbs:  { type: Object, default: () => ({}) }, // segment id -> clip URL (thumbnail)
     beats:          { type: Object, default: null },       // {bpm, beats:[t,...]} | null
+    snapToBeat:     { type: Boolean, default: false },     // snap resize edges to beats
     selected:       { type: Object, default: null },       // {track, id} | null
     cursor:         { type: Number, default: null },       // playhead time (s) | null
   },
@@ -218,6 +221,22 @@ export default {
       return [0, ...this.layoutOf(tIdx).map(s => s.end)];
     },
 
+    // The beat time nearest to ``t`` when it lies within SNAP_TOL_PX of one and
+    // beat snapping is on; null otherwise (no beats analyzed, toggle off, or no
+    // beat close enough). Beat times are sorted, so the scan can stop early.
+    nearestBeat(t) {
+      if (!this.snapToBeat || !this.beats || !this.beats.beats
+          || this.beats.beats.length === 0) return null;
+      const tol = SNAP_TOL_PX / PPS;
+      let best = null, bestD = Infinity;
+      for (const b of this.beats.beats) {
+        if (b > t + tol) break;          // sorted — nothing closer beyond here
+        const d = Math.abs(b - t);
+        if (d < bestD) { bestD = d; best = b; }
+      }
+      return bestD <= tol ? best : null;
+    },
+
     resize() {
       const c = this.$refs.canvas;
       const w = this.$refs.wrap;
@@ -321,6 +340,30 @@ export default {
 
       for (const row of this.visRows()) {
         this.drawTrackRow(row.tIdx, row.top);
+      }
+
+      // While edge-resizing with beat snapping on and the dragged edge is locked
+      // to a beat, mark it with a bright cyan line so the snap is visible.
+      if (this.resizeId !== null && this.snapToBeat) {
+        const segs = this.layoutOf(this.resizeTrack);
+        const s = segs.find(seg => seg.id === this.resizeId);
+        if (s && this.nearestBeat(s.end) != null) {
+          const ctx2 = this.ctx;
+          const rows = this.visRows();
+          const row = rows.find(r => r.tIdx === this.resizeTrack);
+          if (row) {
+            ctx.save();
+            ctx.strokeStyle = '#4dd0e1';
+            ctx.lineWidth = 2;
+            ctx.setLineDash([4, 3]);
+            const x = this.timeToX(s.end);
+            ctx.beginPath();
+            ctx.moveTo(x, RULER_Y);
+            ctx.lineTo(x, row.top + SEG_H);
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
       }
 
       this.drawPlayhead();
@@ -604,22 +647,31 @@ export default {
     emitResize(track, id, duration) { this.$emit('resize', { track, id, duration }); },
     emitReorder(track, from, to) { this.$emit('reorder', { track, from, to }); },
     emitClipDrop(track, id, name) { this.$emit('clipdrop', { track, id, name }); },
+    emitFileDrop(track, id, name) { this.$emit('filedrop', { track, id, name }); },
 
     // ---- Media-tab clip drops ----------------------------------------------
     // Video rows in the Media tab are HTML5 drag sources carrying a small JSON
     // payload ({kind, name}) as text/plain (see media_tab._clip_drag_js). While
     // one is dragged over a block, that block gets a dashed highlight; dropping
     // emits 'clipdrop' and Python assigns the stored clip to the segment. OS
-    // file drags carry a "Files" type and are left alone — they keep their
-    // default browser behavior here.
+    // file drags (from Finder) carry a "Files" type — those are handled too:
+    // the first file is uploaded via /api/projects/files and then assigned
+    // through the same 'filedrop' event path.
 
     isMediaDrag(e) {
       const types = Array.from((e.dataTransfer && e.dataTransfer.types) || []);
       return !types.includes('Files') && types.includes('text/plain');
     },
 
+    isFileDrag(e) {
+      const types = Array.from((e.dataTransfer && e.dataTransfer.types) || []);
+      // OS file drags carry a "Files" type. Some apps (like XnViewMP) might use
+      // text/uri-list instead, so also check for that as a fallback.
+      return types.includes('Files') || types.includes('text/uri-list');
+    },
+
     onDragOver(e) {
-      if (!this.isMediaDrag(e)) return;  // file drags belong to the browser
+      if (!this.isMediaDrag(e) && !this.isFileDrag(e)) return;
       const { x, y } = this.pos(e);
       const seg = this.findSegAt(x, y);
       if (!seg) {
@@ -642,8 +694,74 @@ export default {
       const target = this.clipDrop;
       this.clipDrop = null;
       this.draw();
-      if (!this.isMediaDrag(e)) return;  // file drags belong to the browser
       e.preventDefault();
+
+      // OS file drag from Finder (or XnViewMP, etc.) — upload the first file, then emit 'filedrop'.
+      if (this.isFileDrag(e)) {
+        console.log('file drop detected', {
+          types: Array.from((e.dataTransfer && e.dataTransfer.types) || []),
+          files: e.dataTransfer ? e.dataTransfer.files : null,
+          uriList: e.dataTransfer ? e.dataTransfer.getData('text/uri-list') : null,
+        });
+        const files = e.dataTransfer && e.dataTransfer.files;
+        
+        // Some apps (like XnViewMP) send text/uri-list but no File objects.
+        // Parse the URI list and fetch the file from the URL.
+        if ((!files || files.length === 0) && e.dataTransfer) {
+          const uriList = e.dataTransfer.getData('text/uri-list');
+          if (uriList) {
+            const firstUri = uriList.split('\n')[0].trim();
+            if (firstUri.startsWith('file://')) {
+              // Convert file:// URL to a path. Handle both file:///path and
+              // file://localhost/path formats.
+              let path = decodeURIComponent(firstUri.replace('file://', ''));
+              // Strip 'localhost/' prefix if present (XnViewMP style).
+              if (path.startsWith('localhost/')) {
+                path = '/' + path.slice('localhost/'.length);
+              }
+              console.log('fetching from URI:', path);
+              // The server needs to read this file directly from the filesystem.
+              // We'll POST it to a new endpoint that accepts a file path.
+              fetch('/api/projects/files/from-path', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ path: path }),
+              })
+                .then(resp => {
+                  if (!resp.ok) throw new Error(`upload failed: ${resp.status}`);
+                  return resp.json();
+                })
+                .then(data => {
+                  this.emitFileDrop(target.track, target.id, String(data.name));
+                })
+                .catch(err => {
+                  console.error('file drop upload failed:', err);
+                });
+              return;
+            }
+          }
+        }
+        
+        if (!files || files.length === 0 || !target) return;
+        const file = files[0];
+        const form = new FormData();
+        form.append('file', file, file.name);
+        fetch('/api/projects/files', { method: 'POST', body: form })
+          .then(resp => {
+            if (!resp.ok) throw new Error(`upload failed: ${resp.status}`);
+            return resp.json();
+          })
+          .then(data => {
+            this.emitFileDrop(target.track, target.id, String(data.name));
+          })
+          .catch(err => {
+            console.error('file drop upload failed:', err);
+          });
+        return;
+      }
+
+      // Media-tab drag — parse the JSON payload and emit 'clipdrop'.
+      if (!this.isMediaDrag(e)) return;
       let data = null;
       try {
         data = JSON.parse(e.dataTransfer.getData('text/plain'));
@@ -733,7 +851,13 @@ export default {
         const seg = track ? track.segments.find(s => s.id === this.resizeId) : null;
         if (seg) {
           const end = this.xToTime(x + this.resizeOffsetX);
-          seg.duration = Math.max(MIN_DURATION, round1(end - this.resizeStart));
+          // Beat snapping: lock the dragged edge to a nearby beat so segment
+          // boundaries land on the music. Snapped durations keep full precision
+          // (round1 would pull them off the beat).
+          const snapped = this.nearestBeat(end);
+          const dur = snapped != null ? snapped - this.resizeStart
+                                      : round1(end - this.resizeStart);
+          seg.duration = Math.max(MIN_DURATION, dur);
           this.resize(); // local only — grows the canvas if needed, then redraws
         }
         canvas.style.cursor = 'ew-resize';
