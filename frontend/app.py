@@ -580,8 +580,15 @@ def build_page() -> None:
             state['snap_beats'] = not state['snap_beats']
             on = state['snap_beats']
             timeline.set_snap_to_beat(on)
-            snap_beats_btn.props('dense unelevated dark color=cyan' if on
-                                 else 'dense outlined dark')
+            # props() merges rather than replaces, so each branch must remove
+            # the other state's keys — otherwise cyan/unelevated would stick
+            # around after toggling off and the button would look stuck on.
+            if on:
+                snap_beats_btn.props('dense unelevated dark color=cyan',
+                                     remove='outlined')
+            else:
+                snap_beats_btn.props('dense outlined dark color=primary',
+                                     remove='unelevated')
             if on and not state['beats']:
                 ui.notify('No beats yet — analyze the audio track first '
                           '(select an audio segment → Load tab).', type='info')
