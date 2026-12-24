@@ -7,6 +7,7 @@ function mutates the plan in place and returns something the caller needs for
 UI follow-up (or None/False when the request was invalid, e.g. a stale
 selection). Persisting and refreshing the UI is the caller's job."""
 
+from backend.beats import beat_snapped_duration
 from backend.models import DEFAULT_FPS, RenderPlan, Segment, new_segment_id
 
 # User-facing length limits in *seconds* (the unit the UI and this module's
@@ -44,6 +45,43 @@ def add_segment(
         seg.start_image_path = track.segments[idx - 1].end_image_path
     track.segments.insert(idx, seg)
     return seg
+
+
+def fill_track(
+    plan: RenderPlan, track_idx: int, target_end: float,
+    beats: list[float] | None = None,
+) -> list[Segment]:
+    """Append empty segments to ``track_idx`` until it reaches ``target_end``
+    seconds — the timeline Fill button's pure logic.
+
+    Filling starts where the track currently ends (after its last segment) and
+    keeps appending until the remaining space is smaller than MIN_DURATION. Each
+    new segment spans :func:`beat_snapped_duration` when ``beats`` are given
+    (4 beats, ending on the nearest detected beat), otherwise DEFAULT_DURATION;
+    the final one is trimmed so the track ends exactly at ``target_end``.
+
+    Returns the segments added, in order — empty when there's nothing to fill
+    (an out-of-range track, or one that already reaches/passes ``target_end``)."""
+    if not (0 <= track_idx < len(plan.tracks)):
+        return []
+    track = plan.tracks[track_idx]
+    start = sum(s.duration_seconds for s in track.segments)
+    added: list[Segment] = []
+    while target_end - start >= MIN_DURATION:
+        duration = DEFAULT_DURATION
+        if beats:
+            snapped = beat_snapped_duration(beats, start)
+            if snapped is not None:
+                duration = snapped
+        # Trim the last segment so the track ends exactly at target_end instead
+        # of overshooting it (snapped lengths rarely divide the space evenly).
+        duration = min(duration, target_end - start)
+        seg = add_segment(plan, track_idx, before_id=None, duration=duration)
+        if seg is None:  # defensive — the track index was just validated
+            break
+        added.append(seg)
+        start += seg.duration_seconds
+    return added
 
 
 def duplicate_segment(plan: RenderPlan, seg_id: str) -> Segment | None:

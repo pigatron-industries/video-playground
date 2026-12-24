@@ -34,6 +34,7 @@ from backend.plan_ops import (
     add_segment,
     assign_clip,
     duplicate_segment,
+    fill_track,
     move_segment,
     remove_segment,
     resize_segment,
@@ -533,6 +534,12 @@ def build_page() -> None:
                 ui.button(
                     'Delete', icon='delete',
                     on_click=lambda: delete_selected_segment(),
+                ).props('dense outlined dark')
+                # Fill the selected track's empty tail — from its last segment up
+                # to the end of the audio track — with new segments.
+                ui.button(
+                    'Fill', icon='auto_awesome',
+                    on_click=lambda: fill_selected_track(),
                 ).props('dense outlined dark')
                 # Beat snapping: while on, dragging a segment's right edge locks
                 # it to the nearest beat (needs beats analyzed — see push_beats).
@@ -1493,6 +1500,37 @@ def build_page() -> None:
             select(t_idx, new_seg.id)
             where = 'before the selected one' if seg is not None else 'at the end of this track'
             ui.notify(f'Inserted a {duration:.1f}s segment {where}.', type='positive')
+
+        def fill_selected_track() -> None:
+            """Fill the *selected* track's remaining space — everything from its
+            last segment up to the end of the audio track — with new segments.
+            With beat snapping on and beats loaded, each segment spans 4 beats
+            ending on a beat; the final one is trimmed so the track ends exactly
+            at the audio's end."""
+            if not is_open():
+                ui.notify('Open a project folder first.', type='warning')
+                return
+            plan = load_plan()
+            t_idx = state['sel_track']
+            if t_idx is None or not (0 <= t_idx < len(plan.tracks)):
+                t_idx = 0  # no track selected — fill the main one, like Insert
+            audio = plan.audio_track
+            if audio is None:
+                ui.notify('Add an audio track first — Fill extends to its end.',
+                          type='warning')
+                return
+            target_end = sum(s.duration_seconds for s in audio.segments)
+            beats = state['beats']['beats'] if (state['snap_beats'] and state['beats']) else None
+            added = fill_track(plan, t_idx, target_end, beats=beats)
+            if not added:
+                ui.notify('This track already reaches the end of the audio.', type='info')
+                return
+            save_plan(plan)
+            push_timeline(plan)
+            select(t_idx, added[0].id)  # start working from the first new segment
+            total = sum(s.duration_seconds for s in added)
+            ui.notify(f'Filled {total:.1f}s with {len(added)} '
+                      f'{"segment" if len(added) == 1 else "segments"}.', type='positive')
 
         def delete_selected_segment() -> None:
             """Delete the selected segment; later segments *on its track* move back
