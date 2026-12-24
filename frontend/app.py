@@ -1052,16 +1052,6 @@ def build_page() -> None:
             keep the timeline playhead in step with it."""
             timeline.set_cursor(float(e.args['t']))
 
-        def on_drop_debug(e) -> None:
-            """Diagnostic toast for every timeline drop — shows what the drag
-            actually carried (types, file count, uri-list / text payload), which
-            is what's needed to debug misbehaving drag sources like XnViewMP."""
-            args = e.args or {}
-            ui.notify(
-                f'drop: types={args.get("types")} files={args.get("fileCount")} '
-                f'uriList={args.get("uriList")!r} text={args.get("text")!r}',
-                type='info', timeout=8000)
-
         timeline.on('select', on_select)
         timeline.on('resize', on_resize)
         timeline.on('reorder', on_reorder)

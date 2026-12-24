@@ -162,6 +162,15 @@ export default {
       if (this.clipDrop) { this.clipDrop = null; this.fileDropCount = 1; this.draw(); }
     };
     document.addEventListener('dragend', this._onDragEnd, true);
+    // Document-level capture listeners for OS file drags. Some drag sources
+    // (XnViewMP multi-select) don't deliver dragover/drop to elements the way
+    // normal ones do, so we intercept at the document: when the cursor is over
+    // our canvas, claim the drag (preventDefault + highlight) and handle the
+    // drop ourselves using canvas geometry. Runs before any element handler.
+    this._onDocDragOver = (e) => this.docFileDragOver(e);
+    this._onDocDrop = (e) => this.docFileDrop(e);
+    document.addEventListener('dragover', this._onDocDragOver, true);
+    document.addEventListener('drop', this._onDocDrop, true);
     this._ro = new ResizeObserver(() => this.resize());
     this._ro.observe(this.$refs.wrap);
     this.resize();
@@ -170,6 +179,8 @@ export default {
   beforeUnmount() {
     window.removeEventListener('mouseup', this.onUp);
     document.removeEventListener('dragend', this._onDragEnd, true);
+    document.removeEventListener('dragover', this._onDocDragOver, true);
+    document.removeEventListener('drop', this._onDocDrop, true);
     if (this._ro) this._ro.disconnect();
     this.disposeThumbs();
   },
@@ -705,14 +716,6 @@ export default {
       // Media-tab drags are told apart there by their JSON text/plain payload.
       const { x, y } = this.pos(e);
       const seg = this.findSegAt(x, y);
-      if (!this._dragOverLog || performance.now() - this._dragOverLog > 500) {
-        this._dragOverLog = performance.now();
-        console.log('timeline dragover', {
-          types: Array.from((e.dataTransfer && e.dataTransfer.types) || []),
-          fileCount: e.dataTransfer && e.dataTransfer.files ? e.dataTransfer.files.length : 0,
-          seg: seg ? seg.id : null, x: Math.round(x), y: Math.round(y),
-        });
-      }
       if (!seg) {
         if (this.clipDrop) { this.clipDrop = null; this.draw(); }
         return;  // not over a block: don't claim the drag — no drop here
@@ -737,9 +740,24 @@ export default {
     onDrop(e) {
       // Resolve the target fresh from the cursor position — dragover state can
       // be stale (or never set, if the pointer entered over a gap). Fall back
-      // to whatever block was last highlighted.
+      // to whatever block was last highlighted, then to the row under the
+      // cursor's nearest segment (a drop in a row's empty tail still lands).
       const { x, y } = this.pos(e);
-      const segAtDrop = this.findSegAt(x, y);
+      let segAtDrop = this.findSegAt(x, y);
+      if (!segAtDrop) {
+        const row = this.rowAt(y);
+        if (row) {
+          const layout = this.layoutOf(row.tIdx);
+          if (layout.length) {
+            // Nearest segment by horizontal distance to its span.
+            segAtDrop = layout.reduce((best, s) => {
+              const d = Math.min(Math.abs(x - this.timeToX(s.start)),
+                                 Math.abs(x - this.timeToX(s.end)));
+              return (!best || d < best.d) ? { ...s, track: row.tIdx, d } : best;
+            }, null);
+          }
+        }
+      }
       const target = segAtDrop ? { track: segAtDrop.track, id: segAtDrop.id }
                                : this.clipDrop;
       this.clipDrop = null;
@@ -751,16 +769,6 @@ export default {
       const files = dt ? dt.files : null;
       const uriList = dt ? (dt.getData('text/uri-list') || '') : '';
       const text = dt ? (dt.getData('text/plain') || '') : '';
-      const debug = {
-        types: Array.from((dt && dt.types) || []),
-        fileCount: files ? files.length : 0,
-        uriList, text, target,
-      };
-      console.log('timeline drop', debug);
-      // Surface the payload on screen too (app.py toasts it) — dev tools aren't
-      // always at hand when a drag misbehaves.
-      this.$emit('dropdebug', debug);
-
       if (!target) return;
 
       // Media-tab drag: a JSON payload ({kind, name}) on text/plain, with no
@@ -774,11 +782,14 @@ export default {
         }
       }
 
-      // OS file drag — collect one upload per dropped file, then emit a single
-      // 'filedrop' carrying all stored names in drop order. Real File objects
-      // (Finder, browsers) are posted as multipart uploads; everything else
-      // arrives as paths the server reads from disk: uri-list entries and/or
-      // plain-text lines (XnViewMP uses different ones per selection size).
+      this.processFileDrop(target, files, uriList, text);
+    },
+
+    // Upload every dropped file (real File objects via multipart, or paths from
+    // a uri-list / plain-text payload read server-side) and emit one 'filedrop'
+    // carrying all stored names in drop order. Shared by the element-level and
+    // document-level drop paths.
+    processFileDrop(target, files, uriList, text) {
       const uploads = [];
       if (files && files.length > 0) {
         for (const file of Array.from(files)) {
@@ -817,6 +828,77 @@ export default {
       }).catch(err => {
         console.error('file drop upload failed:', err);
       });
+    },
+
+    // ---- document-level OS file drag interception -------------------------
+    // Catches drags that never reach the element handlers (XnViewMP multi-select
+    // and similar). Only acts when the cursor is over our canvas.
+    _canvasPos(e) {
+      const c = this.$refs.canvas;
+      if (!c) return null;
+      const r = c.getBoundingClientRect();
+      // Outside the canvas box entirely — not ours to handle.
+      if (e.clientX < r.left || e.clientX > r.right
+          || e.clientY < r.top || e.clientY > r.bottom) return null;
+      return { x: e.clientX - r.left, y: e.clientY - r.top };
+    },
+
+    _isOsFileDrag(e) {
+      const types = Array.from((e.dataTransfer && e.dataTransfer.types) || []);
+      return types.includes('Files') || types.includes('text/uri-list');
+    },
+
+    docFileDragOver(e) {
+      if (!this._isOsFileDrag(e)) return;       // media-tab / other drags: leave alone
+      const pos = this._canvasPos(e);
+      if (!pos) return;                          // cursor not over the timeline canvas
+      const seg = this.findSegAt(pos.x, pos.y);
+      if (!seg) {
+        if (this.clipDrop) { this.clipDrop = null; this.draw(); }
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();                      // don't let element handlers double-claim
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+      const files = e.dataTransfer && e.dataTransfer.files;
+      this.fileDropCount = files && files.length > 0 ? files.length : 1;
+      if (!this.clipDrop || this.clipDrop.id !== seg.id) {
+        this.clipDrop = { track: seg.track, id: seg.id };
+        this.draw();
+      }
+    },
+
+    docFileDrop(e) {
+      if (!this._isOsFileDrag(e)) return;
+      const pos = this._canvasPos(e);
+      if (!pos) return;
+      e.preventDefault();
+      e.stopPropagation();
+
+      // Resolve the target: block under cursor, else nearest segment in that row.
+      let seg = this.findSegAt(pos.x, pos.y);
+      if (!seg) {
+        const row = this.rowAt(pos.y);
+        if (row) {
+          const layout = this.layoutOf(row.tIdx);
+          seg = layout.reduce((best, s) => {
+            const d = Math.min(Math.abs(pos.x - this.timeToX(s.start)),
+                               Math.abs(pos.x - this.timeToX(s.end)));
+            return (!best || d < best.d) ? { ...s, track: row.tIdx, d } : best;
+          }, null);
+        }
+      }
+      const target = seg ? { track: seg.track, id: seg.id } : this.clipDrop;
+      this.clipDrop = null;
+      this.fileDropCount = 1;
+      this.draw();
+      if (!target) return;
+
+      const dt = e.dataTransfer;
+      const files = dt ? dt.files : null;
+      const uriList = dt ? (dt.getData('text/uri-list') || '') : '';
+      const text = dt ? (dt.getData('text/plain') || '') : '';
+      this.processFileDrop(target, files, uriList, text);
     },
 
     // Scrub seeks stream to Python (throttled while dragging) so the
