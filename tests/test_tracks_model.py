@@ -141,8 +141,8 @@ def test_tracks_round_trip_through_json() -> None:
     ])
     raw = plan.model_dump_json()
     data = json.loads(raw)
-    # The saved shape is tracks-only; the legacy flat list is gone.
-    assert set(data) == {'width', 'height', 'tracks'}
+    # The saved shape is project settings + tracks; the legacy flat list is gone.
+    assert set(data) == {'width', 'height', 'tracks', 'snap_to_beats'}
 
     reloaded = RenderPlan.model_validate_json(raw)
     assert len(reloaded.tracks) == 2
@@ -150,3 +150,17 @@ def test_tracks_round_trip_through_json() -> None:
         [plan.tracks[0].segments[0].id]
     assert reloaded.tracks[1].mirror_right is True
     assert reloaded.tracks[1].segments[0].duration_seconds == 2.0
+
+
+def test_snap_to_beats_preference_round_trips() -> None:
+    # The toggle's state travels with the project file so reopening restores it.
+    plan = RenderPlan(snap_to_beats=True)
+    reloaded = RenderPlan.model_validate_json(plan.model_dump_json())
+    assert reloaded.snap_to_beats is True
+
+
+def test_snap_to_beats_defaults_off_for_older_files() -> None:
+    # timeline.json files saved before the preference existed simply lack the
+    # key — they load with snapping off rather than failing.
+    plan = RenderPlan.model_validate({'width': 768, 'height': 448, 'tracks': []})
+    assert plan.snap_to_beats is False

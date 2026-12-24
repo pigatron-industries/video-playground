@@ -11,7 +11,9 @@
 // time in seconds (or null to hide it) — dragging the ruler band moves it
 // locally and emits 'seek' (throttled while dragging, always on release).
 // Events out: 'select' ({track, id}), 'resize' ({track, id, duration}),
-// 'reorder' ({track, from, to}), 'seek' ({t}), 'clipdrop' ({track, id, name}),
+// 'reorder' ({track, src_track, from, to}) — 'track'/'to' are the destination
+// row and slot; when a drag crosses rows, 'src_track' differs from 'track'.
+// 'seek' ({t}), 'clipdrop' ({track, id, name}),
 // 'filedrop' ({track, id, names}) — names are the stored clip filenames in drop
 // order; Python assigns them to the target segment and each one to its right.
 // Continuous mousemove while dragging stays local to the widget; only settled
@@ -83,11 +85,14 @@ export default {
       // Reorder drag: a block is grabbed (segDragFrom >= 0) and becomes
       // "engaged" once the pointer moves past a small threshold (so a plain
       // click still selects). dropIndex is the boundary the pointer is nearest
-      // (insertion indicator); dropTo is the slot it will occupy after the move.
-      // Both drags stay within one track — other rows are untouched.
+      // on the target row (insertion indicator); dropTo is the slot it will
+      // occupy there. Moving the pointer onto another row turns the drag into
+      // a cross-track move: dropTrack follows the hovered row, and the segment
+      // lands between that row's segments (pushing them right).
       segDragFrom: -1,
       segDragTrack: -1,
       segDragEngaged: false,
+      dropTrack: -1,
       dropIndex: -1,
       dropTo: -1,
       downX: 0,
@@ -106,6 +111,9 @@ export default {
       // multi-file Finder drag is hovered) — drives how many blocks to the
       // right of the drop target get the dashed highlight.
       fileDropCount: 1,
+      // Track index whose empty tail an OS file drag hovers past its last block
+      // (null otherwise) — dropping there appends one new segment per file.
+      appendDropTrack: null,
     };
   },
 
@@ -159,7 +167,10 @@ export default {
     // document listener catches it so a cancelled (or elsewhere-dropped) drag
     // still clears the timeline's drop highlight.
     this._onDragEnd = () => {
-      if (this.clipDrop) { this.clipDrop = null; this.fileDropCount = 1; this.draw(); }
+      if (this.clipDrop || this.appendDropTrack != null) {
+        this.clipDrop = null; this.fileDropCount = 1;
+        this.appendDropTrack = null; this.draw();
+      }
     };
     document.addEventListener('dragend', this._onDragEnd, true);
     // Document-level capture listeners for OS file drags. Some drag sources
@@ -546,13 +557,29 @@ export default {
         ctx.restore();
       }
 
+      // Dashed cyan hint while an OS file drag hovers this row's empty tail,
+      // past its last block — dropping there appends one new segment per file.
+      if (this.appendDropTrack === tIdx) {
+        const x1 = segs.length ? this.timeToX(segs[segs.length - 1].end) + 2 : LEFT;
+        ctx.save();
+        this.roundRect(x1, top, 180, SEG_H, 6);
+        ctx.setLineDash([5, 4]);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#4dd0e1';
+        ctx.stroke();
+        ctx.restore();
+      }
+
       this.drawReorderIndicator(tIdx, top);
     },
 
-    // Insertion indicator for the engaged reorder drag — drawn on that row only.
+    // Insertion indicator for the engaged reorder drag — drawn on the target
+    // row (the one under the pointer, which may differ from the source row).
     drawReorderIndicator(tIdx, top) {
-      if (!this.segDragEngaged || this.segDragTrack !== tIdx) return;
-      if (this.dropIndex < 0 || this.dropTo === this.segDragFrom) return; // no-op drop
+      if (!this.segDragEngaged || this.dropTrack !== tIdx) return;
+      if (this.dropIndex < 0) return;
+      // Within one track, landing back in the original slot is a no-op.
+      if (tIdx === this.segDragTrack && this.dropTo === this.segDragFrom) return;
       const ctx = this.ctx;
       const bx = this.timeToX(this.boundsOf(tIdx)[this.dropIndex]);
 
@@ -676,7 +703,9 @@ export default {
     // ---- events out -------------------------------------------------------
     emitSelect(track, id) { this.$emit('select', { track, id }); },
     emitResize(track, id, duration) { this.$emit('resize', { track, id, duration }); },
-    emitReorder(track, from, to) { this.$emit('reorder', { track, from, to }); },
+    emitReorder(track, srcTrack, from, to) {
+      this.$emit('reorder', { track, src_track: srcTrack, from, to });
+    },
     emitClipDrop(track, id, name) { this.$emit('clipdrop', { track, id, name }); },
     emitFileDrop(track, id, names) { this.$emit('filedrop', { track, id, names }); },
 
@@ -709,6 +738,35 @@ export default {
       return null;
     },
 
+    // Resolve a drop point to its target: the block under (x, y) when there is
+    // one; in a row's empty tail past the last block, append mode ({id: null} —
+    // Python appends one new segment per file) when allowAppend; otherwise the
+    // row's nearest segment. Null when the point isn't over any track row.
+    dropTargetAt(x, y, allowAppend = false) {
+      const seg = this.findSegAt(x, y);
+      if (seg) return { track: seg.track, id: seg.id };
+      const row = this.rowAt(y);
+      if (!row) return null;
+      const layout = this.layoutOf(row.tIdx);
+      if (allowAppend && (!layout.length
+          || x > this.timeToX(layout[layout.length - 1].end))) {
+        return { track: row.tIdx, id: null };  // past the end — append there
+      }
+      const nearest = layout.reduce((best, s) => {
+        const d = Math.min(Math.abs(x - this.timeToX(s.start)),
+                           Math.abs(x - this.timeToX(s.end)));
+        return (!best || d < best.d) ? { ...s, track: row.tIdx, d } : best;
+      }, null);
+      return nearest ? { track: nearest.track, id: nearest.id } : null;
+    },
+
+    // True when an OS file drag hovers past this row's last block — the tail
+    // where dropping appends fresh segments (drawn as a dashed hint).
+    _pastRowEnd(tIdx, x) {
+      const layout = this.layoutOf(tIdx);
+      return !layout.length || x > this.timeToX(layout[layout.length - 1].end);
+    },
+
     onDragOver(e) {
       // Claim any drag over a block: OS file managers vary in how they present
       // drags (Files, uri-list, or plain-text paths — XnViewMP differs between
@@ -717,8 +775,28 @@ export default {
       const { x, y } = this.pos(e);
       const seg = this.findSegAt(x, y);
       if (!seg) {
-        if (this.clipDrop) { this.clipDrop = null; this.draw(); }
-        return;  // not over a block: don't claim the drag — no drop here
+        // A row's empty tail still claims the drag so a drop there fires (OS
+        // file drags append new segments past the track's end). Only file-ish
+        // drags get the append hint; media-tab drags just claim silently.
+        const row = this.rowAt(y);
+        if (!row) {
+          if (this.clipDrop || this.appendDropTrack != null) {
+            this.clipDrop = null; this.appendDropTrack = null; this.draw();
+          }
+          return;  // not over a track row: don't claim the drag — no drop here
+        }
+        e.preventDefault();  // allow dropping in the tail
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+        const types = Array.from((e.dataTransfer && e.dataTransfer.types) || []);
+        const isFileDrag = types.includes('Files') || types.includes('text/uri-list');
+        const appendTrack = isFileDrag && this._pastRowEnd(row.tIdx, x)
+          ? row.tIdx : null;
+        if (this.clipDrop || this.appendDropTrack !== appendTrack) {
+          this.clipDrop = null;
+          this.appendDropTrack = appendTrack;
+          this.draw();
+        }
+        return;
       }
       e.preventDefault();  // allow dropping on this block
       if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
@@ -727,6 +805,7 @@ export default {
       // one. Media-tab drags and uri-list drags (no File objects yet) count 1.
       const files = e.dataTransfer && e.dataTransfer.files;
       this.fileDropCount = files && files.length > 0 ? files.length : 1;
+      if (this.appendDropTrack != null) this.appendDropTrack = null;
       if (!this.clipDrop || this.clipDrop.id !== seg.id) {
         this.clipDrop = { track: seg.track, id: seg.id };
         this.draw();
@@ -734,41 +813,32 @@ export default {
     },
 
     onDragLeave() {
-      if (this.clipDrop) { this.clipDrop = null; this.fileDropCount = 1; this.draw(); }
+      if (this.clipDrop || this.appendDropTrack != null) {
+        this.clipDrop = null; this.fileDropCount = 1;
+        this.appendDropTrack = null; this.draw();
+      }
     },
 
     onDrop(e) {
       // Resolve the target fresh from the cursor position — dragover state can
-      // be stale (or never set, if the pointer entered over a gap). Fall back
-      // to whatever block was last highlighted, then to the row under the
-      // cursor's nearest segment (a drop in a row's empty tail still lands).
-      const { x, y } = this.pos(e);
-      let segAtDrop = this.findSegAt(x, y);
-      if (!segAtDrop) {
-        const row = this.rowAt(y);
-        if (row) {
-          const layout = this.layoutOf(row.tIdx);
-          if (layout.length) {
-            // Nearest segment by horizontal distance to its span.
-            segAtDrop = layout.reduce((best, s) => {
-              const d = Math.min(Math.abs(x - this.timeToX(s.start)),
-                                 Math.abs(x - this.timeToX(s.end)));
-              return (!best || d < best.d) ? { ...s, track: row.tIdx, d } : best;
-            }, null);
-          }
-        }
-      }
-      const target = segAtDrop ? { track: segAtDrop.track, id: segAtDrop.id }
-                               : this.clipDrop;
-      this.clipDrop = null;
-      this.fileDropCount = 1;
-      this.draw();
-      e.preventDefault();
-
+      // be stale (or never set, if the pointer entered over a gap). A drop in
+      // a row's empty tail past its last block appends new segments there;
+      // otherwise fall back to whatever block was last highlighted.
       const dt = e.dataTransfer;
       const files = dt ? dt.files : null;
       const uriList = dt ? (dt.getData('text/uri-list') || '') : '';
       const text = dt ? (dt.getData('text/plain') || '') : '';
+      // Only OS file drags append past the track's end; a media-tab clip drag
+      // still needs an existing segment to land on.
+      const hasFilePayload = (files && files.length > 0) || !!uriList.trim();
+      const { x, y } = this.pos(e);
+      let target = this.dropTargetAt(x, y, hasFilePayload);
+      if (!target) target = this.clipDrop;
+      this.clipDrop = null;
+      this.fileDropCount = 1;
+      this.appendDropTrack = null;
+      this.draw();
+      e.preventDefault();
       if (!target) return;
 
       // Media-tab drag: a JSON payload ({kind, name}) on text/plain, with no
@@ -854,7 +924,24 @@ export default {
       if (!pos) return;                          // cursor not over the timeline canvas
       const seg = this.findSegAt(pos.x, pos.y);
       if (!seg) {
-        if (this.clipDrop) { this.clipDrop = null; this.draw(); }
+        // Past the track's last block but still within its row: claim the drag
+        // and show the append hint — dropping there creates new segments.
+        const row = this.rowAt(pos.y);
+        if (!row) {
+          if (this.clipDrop || this.appendDropTrack != null) {
+            this.clipDrop = null; this.appendDropTrack = null; this.draw();
+          }
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+        const appendTrack = this._pastRowEnd(row.tIdx, pos.x) ? row.tIdx : null;
+        if (this.clipDrop || this.appendDropTrack !== appendTrack) {
+          this.clipDrop = null;
+          this.appendDropTrack = appendTrack;
+          this.draw();
+        }
         return;
       }
       e.preventDefault();
@@ -862,6 +949,7 @@ export default {
       if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
       const files = e.dataTransfer && e.dataTransfer.files;
       this.fileDropCount = files && files.length > 0 ? files.length : 1;
+      if (this.appendDropTrack != null) this.appendDropTrack = null;
       if (!this.clipDrop || this.clipDrop.id !== seg.id) {
         this.clipDrop = { track: seg.track, id: seg.id };
         this.draw();
@@ -875,22 +963,13 @@ export default {
       e.preventDefault();
       e.stopPropagation();
 
-      // Resolve the target: block under cursor, else nearest segment in that row.
-      let seg = this.findSegAt(pos.x, pos.y);
-      if (!seg) {
-        const row = this.rowAt(pos.y);
-        if (row) {
-          const layout = this.layoutOf(row.tIdx);
-          seg = layout.reduce((best, s) => {
-            const d = Math.min(Math.abs(pos.x - this.timeToX(s.start)),
-                               Math.abs(pos.x - this.timeToX(s.end)));
-            return (!best || d < best.d) ? { ...s, track: row.tIdx, d } : best;
-          }, null);
-        }
-      }
-      const target = seg ? { track: seg.track, id: seg.id } : this.clipDrop;
+      // Resolve the target: block under cursor, else append mode past the row's
+      // last segment, else the row's nearest segment.
+      let target = this.dropTargetAt(pos.x, pos.y, true);
+      if (!target) target = this.clipDrop;
       this.clipDrop = null;
       this.fileDropCount = 1;
+      this.appendDropTrack = null;
       this.draw();
       if (!target) return;
 
@@ -955,6 +1034,7 @@ export default {
           this.segDragFrom = idx;
           this.segDragTrack = seg.track;
           this.segDragEngaged = false;
+          this.dropTrack = seg.track;  // follows the pointer once engaged
           this.dropIndex = -1;
           this.dropTo = -1;
         }
@@ -996,21 +1076,30 @@ export default {
           if (Math.hypot(x - this.downX, y - this.downY) <= 4) return;
           this.segDragEngaged = true;
         }
-        // Snap to the nearest slot boundary *on the dragged segment's track*.
-        // Dropping at boundary b inserts before original slot b, so a segment
-        // dragged from an earlier slot lands one to the left ("release just past
-        // itself" is a no-op).
-        const bounds = this.boundsOf(this.segDragTrack);
+        // The target row follows the pointer: hovering another row turns the
+        // drag into a cross-track move. Over a gap between rows (or above /
+        // below them) the last hovered row stays the target.
+        const row = this.rowAt(y);
+        if (row) this.dropTrack = row.tIdx;
+        const crossTrack = this.dropTrack !== this.segDragTrack;
+        // Snap to the nearest slot boundary *on the target row*. Dropping at
+        // boundary b inserts before original slot b, so within one track a
+        // segment dragged from an earlier slot lands one to the left ("release
+        // just past itself" is a no-op); across tracks there's nothing to
+        // adjust for — the destination slots are counted without the dragged
+        // segment. An empty target row still accepts the drop at its only
+        // boundary (slot 0).
+        const bounds = this.boundsOf(this.dropTrack);
         const n = bounds.length;
-        if (n >= 3) { // at least two segments to reorder
+        if (crossTrack || n >= 3) {
           let best = -1, bestD = Infinity;
           for (let k = 0; k < n; k++) {
             const d = Math.abs(this.timeToX(bounds[k]) - x);
             if (d < bestD) { bestD = d; best = k; }
           }
           this.dropIndex = best;
-          const to = best - (this.segDragFrom < best ? 1 : 0);
-          this.dropTo = Math.max(0, Math.min(n - 2, to));
+          const to = crossTrack ? best : best - (this.segDragFrom < best ? 1 : 0);
+          this.dropTo = Math.max(0, Math.min(n - (crossTrack ? 1 : 2), to));
         } else {
           this.dropIndex = -1;
           this.dropTo = -1;
@@ -1052,13 +1141,19 @@ export default {
 
       if (this.segDragFrom >= 0) {
         let didReorder = false;
-        if (this.segDragEngaged && this.dropTo >= 0 && this.dropTo !== this.segDragFrom) {
-          this.emitReorder(this.segDragTrack, this.segDragFrom, this.dropTo);
+        const crossTrack = this.dropTrack !== this.segDragTrack;
+        // A same-track drop back into the original slot is a no-op; across
+        // tracks any slot is a real move.
+        const noop = !crossTrack && this.dropTo === this.segDragFrom;
+        if (this.segDragEngaged && this.dropTo >= 0 && !noop) {
+          this.emitReorder(this.dropTrack, this.segDragTrack,
+                           this.segDragFrom, this.dropTo);
           didReorder = true;
         }
         this.segDragFrom = -1;
         this.segDragTrack = -1;
         this.segDragEngaged = false;
+        this.dropTrack = -1;
         this.dropIndex = -1;
         this.dropTo = -1;
         if (didReorder) this.suppressNextClick = true; // swallow the click that follows

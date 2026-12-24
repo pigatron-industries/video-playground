@@ -4,7 +4,7 @@ A local tool for building a video from keyframed segments: each segment holds
 a prompt plus optional start/end frame images, gets rendered into a clip by an
 external generation API (or you upload one), and the clips are concatenated
 into `final.mp4`. The timeline is editable — insert/duplicate/delete/reorder/
-resize — across up to three tracks.
+resize, including dragging a segment between tracks — across up to three tracks.
 
 ## Run it
 ```bash
@@ -67,7 +67,8 @@ track, so stale selections fail safely. Arrow keys: ←/→ move within a track,
 `frontend/timeline.py`. Python owns the state and pushes props (`tracks`,
 statuses, prompts, selection, cursor); the widget reports settled interactions
 back as events — `select {track,id}`, `resize {track,id,duration}`,
-`reorder {track,from,to}`, `seek {t}` — which app.py applies through
+`reorder {track,src_track,from,to}` (a drag that crosses rows carries a
+different source/destination track), `seek {t}` — which app.py applies through
 `plan_ops` and saves. Dragging never touches Python mid-gesture, so it stays
 responsive; a hidden right row is filtered client-side via the payload's
 per-track `hidden` flag, so event track indices always point at real plan

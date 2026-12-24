@@ -55,7 +55,9 @@ Librosa pulls in: scipy, soundfile, numba, scikit-learn, pooch, and others (~150
 ## Phase 2: Snap to Beat (done)
 - **"Snap to Beat" toggle** in the timeline toolbar (next to Duplicate/Insert/Delete);
   highlighted cyan while active. Turning it on with no beats analyzed shows a hint
-  pointing at the Analyze Beats button.
+  pointing at the Analyze Beats button. The preference is stored on the plan
+  (`RenderPlan.snap_to_beats` → timeline.json) and restored when a project is opened;
+  older projects without the key load with snapping off.
 - **Client-side snapping** (`timeline.js`): dragging a segment's right edge locks it
   to the nearest beat within `SNAP_TOL_PX` (12 px ≈ 0.3 s at PPS=40). The scan uses
   the sorted beat list and stops early once past the tolerance window. Snapped
@@ -89,6 +91,8 @@ Librosa pulls in: scipy, soundfile, numba, scikit-learn, pooch, and others (~150
   squash a segment below MIN_DURATION is skipped for the next viable one; segments
   running past the last beat keep their duration. Durations stay frame-quantized, so
   boundaries can be off by at most half a frame — same caveat as edge-resize.
+  Cross-track moves (dragging a segment onto another row) re-snap both rows: the
+  destination from the insertion slot, the source from where the gap closed.
 
 ## Phase 3: Finder file drops (done)
 - **Drag any file from Finder** onto a timeline segment to assign it as that segment's clip.

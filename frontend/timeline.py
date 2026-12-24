@@ -34,7 +34,7 @@ class Timeline(Element, component='timeline.js'):
         if on_resize:
             self.on('resize', on_resize)    # e.args = {'track': int, 'id': str, 'duration': float}
         if on_reorder:
-            self.on('reorder', on_reorder)  # e.args = {'track': int, 'from': int, 'to': int}
+            self.on('reorder', on_reorder)  # e.args = {'track': int, 'src_track': int, 'from': int, 'to': int}
         if on_seek:
             self.on('seek', on_seek)        # e.args = {'t': float} — ruler scrub
         if on_clip_drop:

@@ -36,6 +36,7 @@ from backend.plan_ops import (
     duplicate_segment,
     fill_track,
     move_segment,
+    move_segment_across_tracks,
     remove_segment,
     resnap_after_resize,
     resize_segment,
@@ -577,10 +578,10 @@ def build_page() -> None:
             state['beats'] = beats if (beats and beats.get('beats')) else None
             timeline.set_beats(beats)
 
-        def toggle_snap_to_beat() -> None:
-            """Flip beat snapping for edge-resize (timeline toolbar button)."""
-            state['snap_beats'] = not state['snap_beats']
-            on = state['snap_beats']
+        def set_snap_ui(on: bool) -> None:
+            """Apply the Snap to Beat state to the timeline widget and toolbar
+            button. No persistence here — callers decide whether to save it."""
+            state['snap_beats'] = on
             timeline.set_snap_to_beat(on)
             # props() merges rather than replaces, so each branch must remove
             # the other state's keys — otherwise cyan/unelevated would stick
@@ -591,6 +592,17 @@ def build_page() -> None:
             else:
                 snap_beats_btn.props('dense outlined dark color=primary',
                                      remove='unelevated')
+
+        def toggle_snap_to_beat() -> None:
+            """Flip beat snapping for edge-resize (timeline toolbar button)."""
+            on = not state['snap_beats']
+            set_snap_ui(on)
+            # The preference travels with the project file, so reopening it
+            # restores the toggle.
+            if is_open():
+                plan = load_plan()
+                plan.snap_to_beats = on
+                save_plan(plan)
             if on and not state['beats']:
                 ui.notify('No beats yet — analyze the audio track first '
                           '(select an audio segment → Load tab).', type='info')
@@ -896,24 +908,43 @@ def build_page() -> None:
             show_selection()  # the selected segment's range may have shifted
 
         def on_reorder(e) -> None:
-            """A segment was drag-reordered within its track (e.args carries the
-            plan track index and from/to slot indices). Ids are stable, so
+            """A segment was drag-reordered — within its track, or across tracks
+            when the drop landed on another row (e.args carries the destination
+            track/slot plus the source track and slot). Ids are stable, so
             queued/rendering jobs are unaffected."""
             if not is_open():
                 return
             plan = load_plan()
-            t_idx = int(e.args['track'])
-            from_idx = int(e.args['from'])
-            to_idx = int(e.args['to'])
-            if not move_segment(plan, t_idx, from_idx, to_idx):
+            t_idx = int(e.args['track'])          # destination track
+            from_idx = int(e.args['from'])        # slot on the source track
+            to_idx = int(e.args['to'])            # slot on the destination track
+            src_idx = int(e.args.get('src_track', t_idx))
+            if not (0 <= src_idx < len(plan.tracks) and 0 <= t_idx < len(plan.tracks)):
+                return
+            src_segments = plan.tracks[src_idx].segments
+            if not (0 <= from_idx < len(src_segments)):
+                return  # stale slot — the source track changed mid-drag
+            seg_id = src_segments[from_idx].id
+            if src_idx != t_idx:
+                moved = move_segment_across_tracks(plan, src_idx, seg_id, t_idx, to_idx)
+            else:
+                moved = move_segment(plan, t_idx, from_idx, to_idx)
+            if not moved:
                 return
             # Beat snapping: with the toggle on and beats loaded, re-lock the
-            # boundaries from the first affected slot onward so the moved
-            # segments (and everything they shifted) land back on the music in
-            # their new positions. Slots before the move keep their durations.
+            # boundaries so the moved segment (and everything it shifted) lands
+            # back on the music in its new position. On a same-track move that's
+            # one track from the first affected slot; across tracks both rows are
+            # re-snapped — the destination from the insertion slot, the source
+            # from where the gap closed. Slots before those keep their durations.
             if state['snap_beats'] and state.get('beats'):
-                snap_track_to_beats(plan, t_idx, state['beats']['beats'],
-                                    start_idx=min(from_idx, to_idx))
+                beats = state['beats']['beats']
+                if t_idx != src_idx:
+                    snap_track_to_beats(plan, src_idx, beats, start_idx=from_idx)
+                    snap_track_to_beats(plan, t_idx, beats, start_idx=to_idx)
+                else:
+                    snap_track_to_beats(plan, t_idx, beats,
+                                        start_idx=min(from_idx, to_idx))
             save_plan(plan)
             push_timeline(plan)
             select(t_idx, plan.tracks[t_idx].segments[to_idx].id)
@@ -989,9 +1020,12 @@ def build_page() -> None:
             in clips/. The first file goes to the segment that was dropped on, each
             following file to the next segment to its right on that track — when
             there are more files than remaining segments, new ones are appended at
-            the track's end. Kind rules match on_clip_drop (video → audio segment
-            extracts sound; audio can't stand in for picture); a file whose target
-            is skipped leaves that segment untouched."""
+            the track's end. A drop past the track's last segment (id is null)
+            appends one fresh segment per file instead. Appended segments span 4
+            beats ending on a beat when snap-to-beat is on and beats are loaded
+            (same rule as Insert/Fill). Kind rules match on_clip_drop (video →
+            audio segment extracts sound; audio can't stand in for picture); a
+            file whose target is skipped leaves that segment untouched."""
             if not is_open():
                 ui.notify('Open a project folder before adding clips.', type='warning')
                 return
@@ -1002,19 +1036,34 @@ def build_page() -> None:
             if not names:
                 ui.notify('No readable files in that drop.', type='warning')
                 return
-            seg = find_segment(args.get('id'))
-            if seg is None:
-                return  # stale id — the segment went away mid-drag
             plan = load_plan()
-            t_idx = plan.track_index_of(seg.id)
-            if t_idx is None:
-                return
-            track = plan.tracks[t_idx]
-            slot = track.index_of(seg.id)
-            if slot is None:
-                return
+            if args.get('id'):
+                seg = find_segment(args['id'])
+                if seg is None:
+                    return  # stale id — the segment went away mid-drag
+                t_idx = plan.track_index_of(seg.id)
+                if t_idx is None:
+                    return
+                track = plan.tracks[t_idx]
+                slot = track.index_of(seg.id)
+                if slot is None:
+                    return
+            else:
+                # Dropped in the empty tail past the track's last segment —
+                # every file gets a brand-new segment appended at the end.
+                t_idx = int(args.get('track', 0))
+                if not (0 <= t_idx < len(plan.tracks)):
+                    return
+                track = plan.tracks[t_idx]
+                slot = len(track.segments)
+            # Beat-snapped length for appended segments (Insert/Fill rule): with
+            # the toggle on and beats loaded, each new segment spans 4 beats
+            # ending on the nearest detected beat from its start time.
+            beats = (state['beats']['beats']
+                     if (state['snap_beats'] and state.get('beats')) else None)
 
             assigned = 0
+            first_target: Segment | None = None
             skipped: list[str] = []
             for i, name in enumerate(names):
                 clip_path = active_folder() / 'clips' / name
@@ -1038,7 +1087,7 @@ def build_page() -> None:
                     clip_path = Path(converted)
                 # Positional mapping: file i lands on the segment ``i`` slots to
                 # the right of the drop target; files beyond the track's end get
-                # fresh segments appended there.
+                # fresh segments appended there (beat-snapped when snapping is on).
                 if slot + i < len(track.segments):
                     target = track.segments[slot + i]
                     # A queued/in-flight render would overwrite the assignment
@@ -1047,11 +1096,20 @@ def build_page() -> None:
                         skipped.append(f'{name}: {target.id} is still rendering')
                         continue
                 else:
-                    target = add_segment(plan, t_idx, before_id=None)
+                    duration = DEFAULT_DURATION
+                    if beats:
+                        start = sum(s.duration_seconds for s in track.segments)
+                        snapped = beat_snapped_duration(beats, start)
+                        if snapped is not None:
+                            duration = snapped
+                    target = add_segment(plan, t_idx, before_id=None,
+                                         duration=duration)
                     if target is None:
                         break
                 assign_clip(target, str(clip_path))
                 assigned += 1
+                if first_target is None:
+                    first_target = target
 
             if assigned == 0:
                 for reason in skipped:
@@ -1059,10 +1117,12 @@ def build_page() -> None:
                 return
             save_plan(plan)
             push_timeline(load_plan())  # new segments may have been appended
-            select(t_idx, seg.id)
+            select(t_idx, (first_target or track.segments[slot]).id)
             ui.notify(
                 f'Assigned {assigned} {"clip" if assigned == 1 else "clips"} '
-                f'starting at the dropped segment.', type='positive')
+                + ('appended at the end of the track.'
+                   if not args.get('id') else
+                   'starting at the dropped segment.'), type='positive')
             for reason in skipped:
                 ui.notify(reason, type='warning')
 
@@ -1730,6 +1790,9 @@ def build_page() -> None:
                                       audio_flag(plan))
             push_timeline(plan)
             select(None)
+            # The Snap to Beat preference travels with the project file —
+            # restore whatever it stored (off for older projects).
+            set_snap_ui(bool(plan.snap_to_beats))
             # A fresh project starts with the playhead at zero.
             compositor.seek(0.0)
             timeline.set_cursor(0.0)

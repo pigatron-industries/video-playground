@@ -1,11 +1,13 @@
 """Pure edit operations on a RenderPlan's tracks.
 
 Each track is an ordered list of segments; position in that list *is* position
-on the timeline for that row, and every operation stays within one track —
-inserting or removing here never shifts anything on another track. Every
-function mutates the plan in place and returns something the caller needs for
-UI follow-up (or None/False when the request was invalid, e.g. a stale
-selection). Persisting and refreshing the UI is the caller's job."""
+on the timeline for that row. Most operations stay within one track — inserting
+or removing there never shifts anything on another track — except cross-track
+moves (see :func:`move_segment_across_tracks`), which take a segment off one
+track and slot it between two others on another. Every function mutates the
+plan in place and returns something the caller needs for UI follow-up (or
+None/False when the request was invalid, e.g. a stale selection). Persisting
+and refreshing the UI is the caller's job."""
 
 from backend.beats import beat_snapped_duration
 from backend.models import DEFAULT_FPS, RenderPlan, Segment, new_segment_id
@@ -125,6 +127,26 @@ def move_segment(plan: RenderPlan, track_idx: int, from_idx: int, to_idx: int) -
     if not (0 <= from_idx < n and 0 <= to_idx < n) or from_idx == to_idx:
         return False
     segments.insert(to_idx, segments.pop(from_idx))
+    return True
+
+
+def move_segment_across_tracks(plan: RenderPlan, src_idx: int, seg_id: str,
+                               dst_idx: int, to_slot: int) -> bool:
+    """Move the segment ``seg_id`` from track ``src_idx`` onto track ``dst_idx``,
+    inserted at slot ``to_slot`` — later segments on the destination track slide
+    right to make room (and earlier ones on the source track close the gap).
+    ``to_slot`` is clamped into the destination's range, so dropping past its end
+    appends. Returns False for out-of-range tracks or an unknown segment id."""
+    if not (0 <= src_idx < len(plan.tracks) and 0 <= dst_idx < len(plan.tracks)):
+        return False
+    src = plan.tracks[src_idx]
+    i = src.index_of(seg_id)
+    if i is None:
+        return False
+    seg = src.segments.pop(i)
+    dst = plan.tracks[dst_idx]
+    to_slot = max(0, min(int(to_slot), len(dst.segments)))
+    dst.segments.insert(to_slot, seg)
     return True
 
 

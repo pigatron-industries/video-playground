@@ -136,6 +136,10 @@ class RenderPlan(BaseModel):
     width: int = 768
     height: int = 448
     tracks: list[Track] = Field(default_factory=lambda: [Track()])
+    # The timeline's "Snap to Beat" preference — travels with the project file so
+    # reopening a project restores the toggle. Older files without this key load
+    # with snapping off (the pydantic default).
+    snap_to_beats: bool = False
 
     @model_validator(mode='before')
     @classmethod
