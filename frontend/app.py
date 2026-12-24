@@ -965,57 +965,102 @@ def build_page() -> None:
                       else "Reused as this segment's clip.", type='positive')
 
         async def on_file_drop(e) -> None:
-            """A file dropped from Finder onto a timeline block: the client already
-            uploaded it via /api/projects/files and stored it content-addressed in
-            clips/. This handler applies the same kind rules as on_clip_drop (video
-            → audio segment extracts sound; audio can't stand in for picture), then
-            assigns the clip and selects the segment."""
+            """Files dropped from Finder onto a timeline block: the client already
+            uploaded them via /api/projects/files and stored them content-addressed
+            in clips/. The first file goes to the segment that was dropped on, each
+            following file to the next segment to its right on that track — when
+            there are more files than remaining segments, new ones are appended at
+            the track's end. Kind rules match on_clip_drop (video → audio segment
+            extracts sound; audio can't stand in for picture); a file whose target
+            is skipped leaves that segment untouched."""
             if not is_open():
                 ui.notify('Open a project folder before adding clips.', type='warning')
                 return
             args = e.args or {}
+            names = [Path(str(n)).name for n in (args.get('names') or [])]
+            if not names and args.get('name'):  # single-file fallback
+                names = [Path(str(args['name'])).name]
+            if not names:
+                ui.notify('No readable files in that drop.', type='warning')
+                return
             seg = find_segment(args.get('id'))
             if seg is None:
                 return  # stale id — the segment went away mid-drag
-            name = Path(str(args.get('name', ''))).name  # basename only — no traversal
-            clip_path = active_folder() / 'clips' / name
-            if not name or not clip_path.is_file():
-                ui.notify('That file is no longer in the project.', type='negative')
-                return
-            # Kind rules: an audio clip can't stand in for picture, but a video
-            # dropped on an audio segment is fine — its sound gets extracted and
-            # stored as an audio clip instead.
             plan = load_plan()
             t_idx = plan.track_index_of(seg.id)
-            track_kind = plan.tracks[t_idx].kind if t_idx is not None else None
-            clip_kind = _clip_kind(clip_path)
-            if track_kind != clip_kind and \
-                    not (track_kind == 'audio' and clip_kind == 'video'):
-                ui.notify('That file type doesn’t match this segment’s track.',
-                          type='warning')
+            if t_idx is None:
                 return
-            # A queued/in-flight render would overwrite the assignment when it lands.
-            if seg.status in ('queued', 'rendering'):
-                ui.notify('Wait for this segment to finish rendering first.', type='negative')
+            track = plan.tracks[t_idx]
+            slot = track.index_of(seg.id)
+            if slot is None:
                 return
-            stripped = False
-            if track_kind == 'audio' and clip_kind == 'video':
-                converted = await extract_audio_from(clip_path)
-                if converted is None:
-                    return  # no audio stream — already notified
-                clip_path = Path(converted)
-                stripped = True
-            assign_clip(seg, str(clip_path))
-            save_plan(load_plan())
-            push_compositor(load_plan())  # the new clip shows in the preview at once
-            select(int(args.get('track', 0)), seg.id)
-            ui.notify('Audio extracted from that video.' if stripped
-                      else "Dropped file assigned as this segment's clip.", type='positive')
+
+            assigned = 0
+            skipped: list[str] = []
+            for i, name in enumerate(names):
+                clip_path = active_folder() / 'clips' / name
+                if not name or not clip_path.is_file():
+                    skipped.append(f'{name}: no longer in the project')
+                    continue
+                clip_kind = _clip_kind(clip_path)
+                if track.kind != clip_kind and \
+                        not (track.kind == 'audio' and clip_kind == 'video'):
+                    skipped.append(f'{name}: type doesn’t match this track')
+                    continue
+                # Kind rules: an audio clip can't stand in for picture, but a video
+                # dropped on an audio segment is fine — its sound gets extracted and
+                # stored as an audio clip instead. Done before picking the target so
+                # a video without a usable stream doesn't leave an empty segment.
+                if track.kind == 'audio' and clip_kind == 'video':
+                    converted = await extract_audio_from(clip_path)
+                    if converted is None:
+                        skipped.append(f'{name}: no audio stream')
+                        continue
+                    clip_path = Path(converted)
+                # Positional mapping: file i lands on the segment ``i`` slots to
+                # the right of the drop target; files beyond the track's end get
+                # fresh segments appended there.
+                if slot + i < len(track.segments):
+                    target = track.segments[slot + i]
+                    # A queued/in-flight render would overwrite the assignment
+                    # when it lands.
+                    if target.status in ('queued', 'rendering'):
+                        skipped.append(f'{name}: {target.id} is still rendering')
+                        continue
+                else:
+                    target = add_segment(plan, t_idx, before_id=None)
+                    if target is None:
+                        break
+                assign_clip(target, str(clip_path))
+                assigned += 1
+
+            if assigned == 0:
+                for reason in skipped:
+                    ui.notify(reason, type='warning')
+                return
+            save_plan(plan)
+            push_timeline(load_plan())  # new segments may have been appended
+            select(t_idx, seg.id)
+            ui.notify(
+                f'Assigned {assigned} {"clip" if assigned == 1 else "clips"} '
+                f'starting at the dropped segment.', type='positive')
+            for reason in skipped:
+                ui.notify(reason, type='warning')
 
         def on_tick(e) -> None:
             """Playback position reported by the compositor while it plays —
             keep the timeline playhead in step with it."""
             timeline.set_cursor(float(e.args['t']))
+
+        def on_drop_debug(e) -> None:
+            """Diagnostic toast for every timeline drop — shows what the drag
+            actually carried (types, file count, uri-list / text payload), which
+            is what's needed to debug misbehaving drag sources like XnViewMP."""
+            args = e.args or {}
+            ui.notify(
+                f'drop: types={args.get("types")} files={args.get("fileCount")} '
+                f'uriList={args.get("uriList")!r} text={args.get("text")!r}',
+                type='info', timeout=8000)
 
         timeline.on('select', on_select)
         timeline.on('resize', on_resize)

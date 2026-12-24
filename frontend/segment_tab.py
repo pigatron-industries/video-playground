@@ -410,7 +410,9 @@ class SegmentTab:
     # -- public API -------------------------------------------------------
     @staticmethod
     def _set_thumb(img, url: str | None) -> None:
-        img.source = url
+        # NiceGUI's image component crashes on a null src (compute_src calls
+        # .startsWith), so clear to the empty-string default instead of None.
+        img.source = url or ''
         img.visible = bool(url)
 
     def _set_clip_preview(self, url: str | None, mirror: bool = False,

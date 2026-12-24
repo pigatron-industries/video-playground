@@ -40,7 +40,7 @@ class Timeline(Element, component='timeline.js'):
         if on_clip_drop:
             self.on('clipdrop', on_clip_drop)  # e.args = {'track': int, 'id': str, 'name': str}
         if on_file_drop:
-            self.on('filedrop', on_file_drop)  # e.args = {'track': int, 'id': str, 'name': str}
+            self.on('filedrop', on_file_drop)  # e.args = {'track': int, 'id': str, 'names': [str]}
 
     def load(self, tracks, statuses, prompts, thumbs=None):
         """Replace everything in one round trip."""

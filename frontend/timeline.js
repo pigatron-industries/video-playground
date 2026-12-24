@@ -12,7 +12,8 @@
 // locally and emits 'seek' (throttled while dragging, always on release).
 // Events out: 'select' ({track, id}), 'resize' ({track, id, duration}),
 // 'reorder' ({track, from, to}), 'seek' ({t}), 'clipdrop' ({track, id, name}),
-// 'filedrop' ({track, id, name}).
+// 'filedrop' ({track, id, names}) — names are the stored clip filenames in drop
+// order; Python assigns them to the target segment and each one to its right.
 // Continuous mousemove while dragging stays local to the widget; only settled
 // actions (mouseup after a drag, clicking) emit events — seeks are the
 // exception, streamed so the compositor preview can follow the scrub.
@@ -51,11 +52,11 @@ export default {
   template: `
     <div ref="wrap"
          style="width:100%;height:100%;overflow-x:auto;overflow-y:hidden;
-                display:flex;align-items:center;background:#1a1a1e;box-sizing:border-box">
+                display:flex;align-items:center;background:#1a1a1e;box-sizing:border-box"
+         @dragover.capture="onDragOver" @dragleave.capture="onDragLeave" @drop.capture="onDrop">
       <canvas ref="canvas"
               style="display:block;flex-shrink:0;cursor:default"
-              @mousedown="onDown" @mousemove="onMove" @click="onClick"
-              @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop"></canvas>
+              @mousedown="onDown" @mousemove="onMove" @click="onClick"></canvas>
     </div>
   `,
 
@@ -101,6 +102,10 @@ export default {
       // Media-tab clip drop: {track, id} of the block currently highlighted as
       // a drop target while a dragged clip hovers it (null when not hovering).
       clipDrop: null,
+      // Number of files in the OS drag currently over the timeline (1 unless a
+      // multi-file Finder drag is hovered) — drives how many blocks to the
+      // right of the drop target get the dashed highlight.
+      fileDropCount: 1,
     };
   },
 
@@ -154,7 +159,7 @@ export default {
     // document listener catches it so a cancelled (or elsewhere-dropped) drag
     // still clears the timeline's drop highlight.
     this._onDragEnd = () => {
-      if (this.clipDrop) { this.clipDrop = null; this.draw(); }
+      if (this.clipDrop) { this.clipDrop = null; this.fileDropCount = 1; this.draw(); }
     };
     document.addEventListener('dragend', this._onDragEnd, true);
     this._ro = new ResizeObserver(() => this.resize());
@@ -436,6 +441,13 @@ export default {
           ? segs[this.segDragFrom].id
           : null;
 
+      // Index of the block a clip/file drag hovers on this row (-1 when the
+      // hover is elsewhere). A multi-file OS drag outlines every block from it
+      // rightward that will receive one (up to fileDropCount blocks).
+      const dropFrom = this.clipDrop && this.clipDrop.track === tIdx
+        ? segs.findIndex(s => s.id === this.clipDrop.id)
+        : -1;
+
       for (const s of segs) {
         const x1 = this.timeToX(s.start) + 2;
         const w = Math.max(2, this.timeToX(s.end) - x1 - 2);
@@ -503,14 +515,22 @@ export default {
           ctx.fill();
         }
 
-        // Dashed cyan outline while a Media-tab clip is dragged over this block
-        // (matches the .media-drop-active highlight used by the Load tab).
-        if (this.clipDrop && this.clipDrop.id === s.id) {
-          this.roundRect(x1, top, w, SEG_H, 6);
-          ctx.setLineDash([5, 4]);
-          ctx.lineWidth = 2;
-          ctx.strokeStyle = '#4dd0e1';
-          ctx.stroke();
+        // Dashed cyan outline while a Media-tab clip or OS file drag hovers this
+        // block (matches the .media-drop-active highlight used by the Load tab).
+        // For a multi-file drag, every block from the hovered one rightward that
+        // will receive a file gets the same outline.
+        if (dropFrom >= 0) {
+          const k = segs.indexOf(s);
+          const covered = this.fileDropCount > 1
+            ? (k >= dropFrom && k < dropFrom + this.fileDropCount)
+            : s.id === this.clipDrop.id;
+          if (covered) {
+            this.roundRect(x1, top, w, SEG_H, 6);
+            ctx.setLineDash([5, 4]);
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = '#4dd0e1';
+            ctx.stroke();
+          }
         }
         ctx.restore();
       }
@@ -647,39 +667,63 @@ export default {
     emitResize(track, id, duration) { this.$emit('resize', { track, id, duration }); },
     emitReorder(track, from, to) { this.$emit('reorder', { track, from, to }); },
     emitClipDrop(track, id, name) { this.$emit('clipdrop', { track, id, name }); },
-    emitFileDrop(track, id, name) { this.$emit('filedrop', { track, id, name }); },
+    emitFileDrop(track, id, names) { this.$emit('filedrop', { track, id, names }); },
 
     // ---- Media-tab clip drops ----------------------------------------------
     // Video rows in the Media tab are HTML5 drag sources carrying a small JSON
     // payload ({kind, name}) as text/plain (see media_tab._clip_drag_js). While
     // one is dragged over a block, that block gets a dashed highlight; dropping
     // emits 'clipdrop' and Python assigns the stored clip to the segment. OS
-    // file drags (from Finder) carry a "Files" type — those are handled too:
-    // the first file is uploaded via /api/projects/files and then assigned
-    // through the same 'filedrop' event path.
+    // file drags are handled too: every dropped file is uploaded — as multipart
+    // File objects when present (Finder), or by path via /api/projects/files/
+    // from-path for uri-list / plain-text representations (XnViewMP) — then one
+    // 'filedrop' event carries all stored names in drop order; Python assigns
+    // them to the target segment and each following segment on its track.
 
-    isMediaDrag(e) {
-      const types = Array.from((e.dataTransfer && e.dataTransfer.types) || []);
-      return !types.includes('Files') && types.includes('text/plain');
-    },
-
-    isFileDrag(e) {
-      const types = Array.from((e.dataTransfer && e.dataTransfer.types) || []);
-      // OS file drags carry a "Files" type. Some apps (like XnViewMP) might use
-      // text/uri-list instead, so also check for that as a fallback.
-      return types.includes('Files') || types.includes('text/uri-list');
+    // A uri-list entry or plain-text line -> an absolute filesystem path the
+    // server can read directly. Accepts file:// URLs (including XnViewMP's
+    // file://localhost/... style) and bare POSIX paths; null for anything else.
+    uriToPath(s) {
+      s = (s || '').trim();
+      if (!s || s.startsWith('#')) return null;  // skip blank lines / comments
+      if (s.startsWith('file://')) {
+        let p = decodeURIComponent(s.replace('file://', ''));
+        // Strip 'localhost/' prefix if present (XnViewMP style).
+        if (p.startsWith('localhost/')) {
+          p = '/' + p.slice('localhost/'.length);
+        }
+        return p;
+      }
+      if (s.startsWith('/')) return s;
+      return null;
     },
 
     onDragOver(e) {
-      if (!this.isMediaDrag(e) && !this.isFileDrag(e)) return;
+      // Claim any drag over a block: OS file managers vary in how they present
+      // drags (Files, uri-list, or plain-text paths — XnViewMP differs between
+      // single and multi selection), and the payload can't be read until drop.
+      // Media-tab drags are told apart there by their JSON text/plain payload.
       const { x, y } = this.pos(e);
       const seg = this.findSegAt(x, y);
+      if (!this._dragOverLog || performance.now() - this._dragOverLog > 500) {
+        this._dragOverLog = performance.now();
+        console.log('timeline dragover', {
+          types: Array.from((e.dataTransfer && e.dataTransfer.types) || []),
+          fileCount: e.dataTransfer && e.dataTransfer.files ? e.dataTransfer.files.length : 0,
+          seg: seg ? seg.id : null, x: Math.round(x), y: Math.round(y),
+        });
+      }
       if (!seg) {
         if (this.clipDrop) { this.clipDrop = null; this.draw(); }
         return;  // not over a block: don't claim the drag — no drop here
       }
       e.preventDefault();  // allow dropping on this block
       if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+      // An OS file drag may carry several files; remember how many so draw()
+      // can highlight every block from the target rightward that will receive
+      // one. Media-tab drags and uri-list drags (no File objects yet) count 1.
+      const files = e.dataTransfer && e.dataTransfer.files;
+      this.fileDropCount = files && files.length > 0 ? files.length : 1;
       if (!this.clipDrop || this.clipDrop.id !== seg.id) {
         this.clipDrop = { track: seg.track, id: seg.id };
         this.draw();
@@ -687,85 +731,92 @@ export default {
     },
 
     onDragLeave() {
-      if (this.clipDrop) { this.clipDrop = null; this.draw(); }
+      if (this.clipDrop) { this.clipDrop = null; this.fileDropCount = 1; this.draw(); }
     },
 
     onDrop(e) {
-      const target = this.clipDrop;
+      // Resolve the target fresh from the cursor position — dragover state can
+      // be stale (or never set, if the pointer entered over a gap). Fall back
+      // to whatever block was last highlighted.
+      const { x, y } = this.pos(e);
+      const segAtDrop = this.findSegAt(x, y);
+      const target = segAtDrop ? { track: segAtDrop.track, id: segAtDrop.id }
+                               : this.clipDrop;
       this.clipDrop = null;
+      this.fileDropCount = 1;
       this.draw();
       e.preventDefault();
 
-      // OS file drag from Finder (or XnViewMP, etc.) — upload the first file, then emit 'filedrop'.
-      if (this.isFileDrag(e)) {
-        const files = e.dataTransfer && e.dataTransfer.files;
-        
-        // Some apps (like XnViewMP) send text/uri-list but no File objects.
-        // Parse the URI list and fetch the file from the URL.
-        if ((!files || files.length === 0) && e.dataTransfer) {
-          const uriList = e.dataTransfer.getData('text/uri-list');
-          if (uriList) {
-            const firstUri = uriList.split('\n')[0].trim();
-            if (firstUri.startsWith('file://')) {
-              // Convert file:// URL to a path. Handle both file:///path and
-              // file://localhost/path formats.
-              let path = decodeURIComponent(firstUri.replace('file://', ''));
-              // Strip 'localhost/' prefix if present (XnViewMP style).
-              if (path.startsWith('localhost/')) {
-                path = '/' + path.slice('localhost/'.length);
-              }
-              // The server needs to read this file directly from the filesystem.
-              // We'll POST it to a new endpoint that accepts a file path.
-              fetch('/api/projects/files/from-path', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ path: path }),
-              })
-                .then(resp => {
-                  if (!resp.ok) throw new Error(`upload failed: ${resp.status}`);
-                  return resp.json();
-                })
-                .then(data => {
-                  this.emitFileDrop(target.track, target.id, String(data.name));
-                })
-                .catch(err => {
-                  console.error('file drop upload failed:', err);
-                });
-              return;
-            }
-          }
+      const dt = e.dataTransfer;
+      const files = dt ? dt.files : null;
+      const uriList = dt ? (dt.getData('text/uri-list') || '') : '';
+      const text = dt ? (dt.getData('text/plain') || '') : '';
+      const debug = {
+        types: Array.from((dt && dt.types) || []),
+        fileCount: files ? files.length : 0,
+        uriList, text, target,
+      };
+      console.log('timeline drop', debug);
+      // Surface the payload on screen too (app.py toasts it) — dev tools aren't
+      // always at hand when a drag misbehaves.
+      this.$emit('dropdebug', debug);
+
+      if (!target) return;
+
+      // Media-tab drag: a JSON payload ({kind, name}) on text/plain, with no
+      // file representations alongside it.
+      if ((!files || files.length === 0) && !uriList && text) {
+        let data = null;
+        try { data = JSON.parse(text); } catch (_) { /* not our payload */ }
+        if (data && (data.kind === 'video' || data.kind === 'audio') && data.name) {
+          this.emitClipDrop(target.track, target.id, String(data.name));
+          return;
         }
-        
-        if (!files || files.length === 0 || !target) return;
-        const file = files[0];
-        const form = new FormData();
-        form.append('file', file, file.name);
-        fetch('/api/projects/files', { method: 'POST', body: form })
-          .then(resp => {
-            if (!resp.ok) throw new Error(`upload failed: ${resp.status}`);
-            return resp.json();
-          })
-          .then(data => {
-            this.emitFileDrop(target.track, target.id, String(data.name));
-          })
-          .catch(err => {
-            console.error('file drop upload failed:', err);
-          });
-        return;
       }
 
-      // Media-tab drag — parse the JSON payload and emit 'clipdrop'.
-      if (!this.isMediaDrag(e)) return;
-      let data = null;
-      try {
-        data = JSON.parse(e.dataTransfer.getData('text/plain'));
-      } catch (_) { /* not our payload — ignore */ }
-      // Video and audio clips are both droppable; Python checks the kind
-      // against the target track — a video dropped on an audio segment has
-      // its sound extracted into a new audio clip instead of being refused.
-      if (!data || (data.kind !== 'video' && data.kind !== 'audio')
-          || !data.name || !target) return;
-      this.emitClipDrop(target.track, target.id, String(data.name));
+      // OS file drag — collect one upload per dropped file, then emit a single
+      // 'filedrop' carrying all stored names in drop order. Real File objects
+      // (Finder, browsers) are posted as multipart uploads; everything else
+      // arrives as paths the server reads from disk: uri-list entries and/or
+      // plain-text lines (XnViewMP uses different ones per selection size).
+      const uploads = [];
+      if (files && files.length > 0) {
+        for (const file of Array.from(files)) {
+          const form = new FormData();
+          form.append('file', file, file.name);
+          uploads.push(fetch('/api/projects/files', { method: 'POST', body: form })
+            .then(resp => {
+              if (!resp.ok) throw new Error(`upload failed: ${resp.status}`);
+              return resp.json();
+            })
+            .then(data => String(data.name)));
+        }
+      } else {
+        const paths = [];
+        for (const line of [...uriList.split('\n'), ...text.split('\n')]) {
+          const p = this.uriToPath(line);
+          if (p && !paths.includes(p)) paths.push(p);
+        }
+        for (const p of paths) {
+          uploads.push(fetch('/api/projects/files/from-path', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path: p }),
+          })
+            .then(resp => {
+              if (!resp.ok) throw new Error(`upload failed: ${resp.status}`);
+              return resp.json();
+            })
+            .then(data => String(data.name)));
+        }
+      }
+
+      Promise.all(uploads).then(names => {
+        names = names.filter(Boolean);
+        if (names.length) this.emitFileDrop(target.track, target.id, names);
+      }).catch(err => {
+        console.error('file drop upload failed:', err);
+      });
     },
 
     // Scrub seeks stream to Python (throttled while dragging) so the
