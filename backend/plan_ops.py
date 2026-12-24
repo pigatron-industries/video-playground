@@ -128,6 +128,73 @@ def move_segment(plan: RenderPlan, track_idx: int, from_idx: int, to_idx: int) -
     return True
 
 
+def _nearest_beat_index(beats: list[float], t: float) -> int:
+    """Index of the detected beat closest to ``t`` (earliest on a tie)."""
+    best_i, best_d = 0, abs(beats[0] - t)
+    for i in range(1, len(beats)):
+        d = abs(beats[i] - t)
+        if d < best_d:
+            best_i, best_d = i, d
+    return best_i
+
+
+def resnap_after_resize(plan: RenderPlan, seg_id: str, duration: float,
+                        beats: list[float]) -> bool:
+    """Resize ``seg_id`` and re-lock every later segment on its track to beats.
+
+    Detected beat intervals are rarely perfectly even, so keeping a segment's
+    length in seconds doesn't keep its end on the music once an earlier resize
+    shifts it. Instead each later segment keeps the *number of beats* it spanned:
+    its old start and end are mapped to their nearest detected beats, and its new
+    end is locked to the beat that many intervals after its new start — so a
+    segment covering beats 3–5 still covers exactly two intervals even when those
+    intervals differ slightly. Segments whose ends were off-grid keep their
+    nearest-beat estimate of the span; one that would run past the last beat or
+    land under MIN_DURATION keeps its duration. With no beats this is just
+    :func:`resize_segment`. Returns True when anything changed."""
+    if not beats:
+        return resize_segment(plan, seg_id, duration)
+    t_idx = plan.track_index_of(seg_id)
+    if t_idx is None:
+        return False
+    track = plan.tracks[t_idx]
+    idx = track.index_of(seg_id)
+    assert idx is not None  # guaranteed by track_index_of
+
+    # Beat span of every later segment in the *old* layout — the resized
+    # segment's current duration still counts toward their starts.
+    spans: dict[str, int] = {}
+    t = 0.0
+    for i, s in enumerate(track.segments):
+        if i > idx:
+            start_i = _nearest_beat_index(beats, t)
+            end_i = _nearest_beat_index(beats, t + s.duration_seconds)
+            spans[s.id] = max(end_i - start_i, 0)
+        t += s.duration_seconds
+
+    changed = resize_segment(plan, seg_id, duration)
+
+    # Walk the later segments in their new positions, anchoring each end to the
+    # beat ``span`` intervals after its (new) start.
+    t = sum(s.duration_seconds for s in track.segments[:idx + 1])
+    for s in track.segments[idx + 1:]:
+        span = spans.get(s.id, 0)
+        if span >= 1:
+            target_i = _nearest_beat_index(beats, t) + span
+            # A beat closer than MIN_DURATION would squash the segment — step to
+            # the next one that can hold it.
+            while target_i < len(beats) and beats[target_i] - t < MIN_DURATION:
+                target_i += 1
+            if target_i < len(beats):
+                new_frames = _seconds_to_frames(beats[target_i] - t, s.fps)
+                if new_frames != s.duration_frames:
+                    s.duration_frames = new_frames
+                    changed = True
+        # Past the last beat there's nothing to anchor to — keep the duration.
+        t += s.duration_seconds
+    return changed
+
+
 def snap_track_to_beats(plan: RenderPlan, track_idx: int, beats: list[float],
                         start_idx: int = 0) -> bool:
     """Re-lock boundaries on ``track_idx`` to a beat — used after a reorder.

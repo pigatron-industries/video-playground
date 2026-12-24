@@ -37,6 +37,7 @@ from backend.plan_ops import (
     fill_track,
     move_segment,
     remove_segment,
+    resnap_after_resize,
     resize_segment,
     snap_track_to_beats,
 )
@@ -873,11 +874,20 @@ def build_page() -> None:
 
         def on_resize(e) -> None:
             """An edge drag settled: the segment got a new duration, later ones
-            *on its track* ripple."""
+            *on its track* ripple. With beat snapping on and beats loaded, each
+            later segment also keeps the number of beats it spanned — its end is
+            re-locked to the beat that many intervals after its new start."""
             if not is_open():
                 return
             plan = load_plan()
-            if not resize_segment(plan, e.args['id'], e.args['duration']):
+            seg_id = e.args['id']
+            duration = float(e.args['duration'])
+            if state['snap_beats'] and state.get('beats'):
+                changed = resnap_after_resize(plan, seg_id, duration,
+                                              state['beats']['beats'])
+            else:
+                changed = resize_segment(plan, seg_id, duration)
+            if not changed:
                 return
             save_plan(plan)
             timeline.sync_tracks(tracks_payload(plan))  # keep the prop in sync, no echo

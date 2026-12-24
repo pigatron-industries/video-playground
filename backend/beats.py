@@ -39,6 +39,25 @@ def _sidecar_matches(path: Path, key: str) -> bool:
         return False
 
 
+# Bump when the analysis output changes for the same audio content (e.g. new
+# extension logic) so caches written by older versions are re-analyzed instead
+# of served as fresh.
+_CACHE_VERSION = 2
+
+
+def _read_beat_cache(cache_path: Path) -> dict | None:
+    """Read a cached beat result, or None when missing, corrupt, or written by
+    an older analysis version."""
+    try:
+        data = json.loads(cache_path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or data.get('v') != _CACHE_VERSION:
+        return None
+    result = data.get('result')
+    return result if isinstance(result, dict) else None
+
+
 def _build_audio_bed(items: list[tuple[str, float]], out_path: Path) -> None:
     """Concatenate the audio track's clips into one bed at ``out_path``.
 
@@ -112,6 +131,82 @@ def _extend_beats_to_tail(y: np.ndarray, sr: int, beat_times: list[float],
     return merged
 
 
+def _extend_beats_to_head(y: np.ndarray, sr: int, beat_times: list[float],
+                          max_rounds: int = 5) -> list[float]:
+    """Re-run beat tracking on the audio head when the main pass starts late.
+
+    Mirror image of :func:`_extend_beats_to_tail`: librosa's global DP tracker
+    can skip an intro whose onset envelope is weak or sparse, so the first
+    detected beat lands well after the music actually begins. When that gap is
+    more than two median inter-beat intervals, ``beat_track`` is re-run on a
+    slice covering the start plus a few beats past the first detection (so it
+    locks onto the same grid) and any earlier beats are merged in. Repeats
+    until no new beats are found or ``max_rounds`` is reached.
+
+    Re-running doesn't always recover an abrupt intro — librosa's DP can refuse
+    to place beats there no matter how much context it gets. As a fallback the
+    grid is then walked backwards from the first detection while each candidate
+    still has onset evidence; a silent or pad-only lead-in stops the walk so no
+    beats are invented.
+
+    Best-effort: returns ``beat_times`` unchanged if anything goes wrong.
+    """
+    if len(beat_times) < 2:
+        return beat_times
+    gaps = [b - a for a, b in zip(beat_times, beat_times[1:]) if b > a]
+    if not gaps:
+        return beat_times
+    interval = statistics.median(gaps)
+    duration = len(y) / sr
+
+    merged = list(beat_times)
+    try:
+        import librosa
+        for _ in range(max_rounds):
+            first = merged[0]
+            if first <= 2 * interval:
+                break
+            # A few beats of context past the first detection so the head run
+            # locks onto the same phase; the slice always starts at t=0.
+            end_t = min(duration, first + max(4 * interval, 1.0))
+            _, frames = librosa.beat.beat_track(y=y[:int(end_t * sr)], sr=sr)
+            if len(frames) == 0:
+                break
+            # Slice starts at zero, so frame times are already absolute.
+            head = librosa.frames_to_time(frames, sr=sr).tolist()
+            # Beats at or after the previous start are already covered; keep
+            # only those clearly before it so the merge can't duplicate.
+            new = sorted(t for t in head if t < first - 0.5 * interval)
+            if not new:
+                break
+            merged = new + merged
+
+        # Fallback: walk the grid backwards from the first detection while each
+        # candidate still has onset evidence (see docstring).
+        first = merged[0]
+        if first > 2 * interval:
+            oenv = librosa.onset.onset_strength(
+                y=y[:int(min(duration, first + 4 * interval) * sr)], sr=sr)
+            ot = librosa.frames_to_time(np.arange(len(oenv)), sr=sr)
+            # Reference onset strength at the confirmed beats near the start.
+            ref = [oenv[np.argmin(abs(ot - t))]
+                   for t in (first + k * interval for k in range(4))
+                   if 0 <= t < duration]
+            if ref:
+                threshold = max(0.25 * sum(ref) / len(ref), 1e-9)
+                t = first - interval
+                while t >= 0.0:
+                    window = (ot >= t - 0.1) & (ot <= t + 0.1)
+                    local = oenv[window].max() if window.any() else 0.0
+                    if local < threshold:
+                        break
+                    merged.insert(0, t)
+                    t -= interval
+    except Exception as exc:  # noqa: BLE001 — extension is best-effort
+        print(f"beat analysis: head extension failed: {exc}")
+    return merged
+
+
 def analyze_beats(items: list[tuple[str, float]], base_dir: Path) -> dict | None:
     """Analyze the audio bed's beats and return ``{bpm, beats}`` or None on failure.
 
@@ -130,10 +225,9 @@ def analyze_beats(items: list[tuple[str, float]], base_dir: Path) -> dict | None
 
     # Fast path: cached result for this exact content.
     if _sidecar_matches(cache_path, key):
-        try:
-            return json.loads(cache_path.read_text())
-        except (OSError, json.JSONDecodeError):
-            pass  # corrupt cache — re-analyze
+        cached = _read_beat_cache(cache_path)
+        if cached is not None:
+            return cached
 
     # Build the bed (or reuse a fresh one from a previous run).
     if not _sidecar_matches(bed_path, key):
@@ -171,7 +265,9 @@ def analyze_beats(items: list[tuple[str, float]], base_dir: Path) -> dict | None
         else:
             bpm = float(tempo)
         beat_times = librosa.frames_to_time(beat_frames, sr=sr).tolist()
-        # The global DP tracker can stop early on fading tails — extend it.
+        # The global DP tracker can skip a weak intro or stop early on a fading
+        # tail — extend both ends.
+        beat_times = _extend_beats_to_head(y, sr, beat_times)
         beat_times = _extend_beats_to_tail(y, sr, beat_times)
         result = {
             "bpm": bpm,
@@ -181,9 +277,9 @@ def analyze_beats(items: list[tuple[str, float]], base_dir: Path) -> dict | None
         print(f"beat analysis failed: {exc}")
         return None
 
-    # Cache the result.
+    # Cache the result (versioned so future logic changes invalidate it).
     try:
-        cache_path.write_text(json.dumps(result))
+        cache_path.write_text(json.dumps({'v': _CACHE_VERSION, 'result': result}))
         _sidecar(cache_path).write_text(key)
     except OSError:
         pass  # caching is best-effort
@@ -203,10 +299,7 @@ def load_cached_beats(base_dir: Path, items: list[tuple[str, float]]) -> dict | 
     cache_path = base_dir / "renders" / "beats.json"
     if not _sidecar_matches(cache_path, key):
         return None
-    try:
-        return json.loads(cache_path.read_text())
-    except (OSError, json.JSONDecodeError):
-        return None
+    return _read_beat_cache(cache_path)
 
 
 def beat_snapped_duration(beats: list[float], start: float, n_beats: int = 4) -> float | None:

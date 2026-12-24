@@ -9,8 +9,8 @@ Added beat detection to the audio track using librosa. The feature analyzes the 
 - **Beat detection**: Uses `librosa.beat.beat_track` to detect tempo and beat timestamps.
 - **Audio bed building**: Concatenates audio track segments (trimmed to their segment durations) into a single m4a file via ffmpeg, mirroring the render pipeline's `_mux_audio_bed`.
 - **Decoding**: Converts the m4a bed to mono 22kHz WAV via ffmpeg for reliable librosa/soundfile loading.
-- **Caching**: Results are cached as `renders/beats.json` with a sidecar key file (`renders/beats.key`). The key is a content hash of clip identities + durations, so re-analysis only happens when the audio bed changes.
-- **Tail extension**: librosa's global DP tracker can end its path before the music does — during a fade-out it drops beats that are still clearly present. When the last detected beat sits more than two median inter-beat intervals before the end of the audio, `beat_track` is re-run on a slice starting a few beats earlier (so it locks onto the same grid) and later beats are merged in (`_extend_beats_to_tail`). Repeats until no new beats appear; best-effort, so a failure just keeps the original detections.
+- **Caching**: Results are cached as `renders/beats.json` with a sidecar key file (`renders/beats.key`). The key is a content hash of clip identities + durations, so re-analysis only happens when the audio bed changes. Cached results also carry a small version tag (`v`), so caches written by older analysis logic are treated as stale and re-analyzed automatically.
+- **Head/tail extension**: librosa's global DP tracker can skip an intro whose onset envelope is weak or sparse (the first beat lands well after the music starts) and end its path before the music does (during a fade-out it drops beats that are still clearly present). When the first/last detected beat sits more than two median inter-beat intervals inside the audio, `beat_track` is re-run on a slice covering that end plus a few beats of context (so it locks onto the same grid) and the earlier/later beats are merged in (`_extend_beats_to_head` / `_extend_beats_to_tail`). Each repeats until no new beats appear. Re-running doesn't always recover an abrupt intro, so as a fallback the head grid is walked backwards from the first detection while each candidate beat still has onset evidence (≥ 25% of the mean onset strength at the confirmed beats near the start) — a silent or pad-only lead-in stops the walk. Best-effort throughout: a failure just keeps the original detections.
 - **API**:
   - `analyze_beats(items, base_dir)` → `{bpm, beats: [t0, t1, ...]}` or None
   - `load_cached_beats(base_dir, items)` → cached result if fresh, else None
@@ -62,6 +62,14 @@ Librosa pulls in: scipy, soundfile, numba, scikit-learn, pooch, and others (~150
   durations keep full precision — the usual 0.1 s rounding would pull them off the beat.
 - **Visual feedback**: while resizing with snapping on, a dashed cyan line marks the
   edge when it's locked to a beat.
+- **Follow-up segments keep their beat span** (`resnap_after_resize()` in
+  `backend/plan_ops.py`): detected intervals are rarely perfectly even, so keeping a
+  later segment's length in seconds doesn't keep its end on the music once an earlier
+  resize shifts it. Instead each segment after the resized one keeps the *number of
+  beats* it spanned — its old start/end map to their nearest detected beats, and its
+  new end locks to the beat that many intervals after its new start. Off-grid ends
+  keep a nearest-beat estimate of their span; segments past the last beat or under
+  MIN_DURATION keep their duration.
 - **Server side** (`app.py`): `toggle_snap_to_beat()` flips per-page state and pushes
   the `snapToBeat` prop via `Timeline.set_snap_to_beat()`; all ruler-beat updates now
   go through `push_beats()`, which also tracks whether beats are loaded for the hint.
@@ -89,6 +97,6 @@ Librosa pulls in: scipy, soundfile, numba, scikit-learn, pooch, and others (~150
 - Visual feedback: the target block gets the same dashed highlight during the drag as Media-tab clips do.
 
 ## Testing
-- Unit tests for cache logic, key generation, plan extraction, and tail extension (`tests/test_beats.py`).
+- Unit tests for cache logic, key generation, plan extraction, and head/tail extension (`tests/test_beats.py`).
 - Integration test with real audio fixture (120 BPM percussive pattern) verifies end-to-end analysis.
 - All 141 existing tests continue to pass.
