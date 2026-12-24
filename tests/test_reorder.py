@@ -8,8 +8,10 @@ Run with pytest from the project root:
     .venv/bin/python -m pytest tests/test_reorder.py
 """
 
+import pytest
+
 from backend.models import RenderPlan, Segment, Track
-from backend.plan_ops import move_segment
+from backend.plan_ops import move_segment, snap_track_to_beats
 
 
 def seg(id_: str, seconds: float = 5.0, **kwargs) -> Segment:
@@ -100,3 +102,106 @@ def test_out_of_range_track_rejected() -> None:
     assert move_segment(plan, 1, 0, 1) is False   # no second track
     assert move_segment(plan, -1, 0, 1) is False
     assert [s.id for s in plan.tracks[0].segments] == ['a', 'b']
+
+
+# --- beat snapping after a reorder -------------------------------------------
+
+def fseg(id_: str, frames: int) -> Segment:
+    """A segment with an exact frame count (beat-aligned tests need precision)."""
+    return Segment(id=id_, duration_frames=frames)
+
+
+def _ends_on_beats(track: Track, beats: list[float], tol: float = 1 / 24 + 1e-3) -> bool:
+    """True when every segment end sits within ``tol`` of some detected beat."""
+    return all(min(abs(end - b) for b in beats) <= tol
+               for _, end in (track.span_of(s.id) for s in track.segments))
+
+
+def test_reorder_resnaps_boundaries_to_beats() -> None:
+    # Irregularly spaced beats at frame-exact positions (41, 94 and 155 frames
+    # at 24fps). The segments span beat-to-beat, but their lengths are not
+    # multiples of one common interval — so permuting them shifts every
+    # boundary off the grid.
+    beats = [0.0, round(41 / 24, 3), round(94 / 24, 3), round(155 / 24, 3)]
+    a = fseg('a', 41)   # ends on beat 1
+    b = fseg('b', 53)   # starts at beat 1, ends on beat 2
+    c = fseg('c', 61)   # starts at beat 2, ends on beat 3
+    plan = plan_with(a, b, c)
+    assert _ends_on_beats(plan.tracks[0], beats)
+
+    # Move the last segment to the front: boundaries land off-grid.
+    assert move_segment(plan, 0, 2, 0) is True
+    track = plan.tracks[0]
+    assert [s.id for s in track.segments] == ['c', 'a', 'b']
+    assert not _ends_on_beats(track, beats)
+
+    # Re-snapping locks each end back onto the nearest beat in its new slot.
+    assert snap_track_to_beats(plan, 0, beats) is True
+    assert [s.id for s in track.segments] == ['c', 'a', 'b']  # order kept
+    assert _ends_on_beats(track, beats)
+
+
+def test_snap_leaves_segments_before_the_move_untouched() -> None:
+    # Dragging a segment backwards leaves the slots before it alone: w sits
+    # deliberately off-grid and must keep its duration, while everything from
+    # the first affected slot onward re-locks onto beats.
+    beats = [0.0, round(41 / 24, 3), round(94 / 24, 3), round(155 / 24, 3), 9.0]
+    w = fseg('w', 50)   # ends at ~2.083s — off-grid on purpose
+    x = fseg('x', 61)
+    y = fseg('y', 61)
+    z = fseg('z', 43)
+    plan = plan_with(w, x, y, z)
+
+    # Move y (slot 2) back to slot 1 -> [w, y, x, z]; w is before the move.
+    assert move_segment(plan, 0, 2, 1) is True
+    track = plan.tracks[0]
+    assert [s.id for s in track.segments] == ['w', 'y', 'x', 'z']
+
+    assert snap_track_to_beats(plan, 0, beats, start_idx=min(2, 1)) is True
+    # w keeps its off-grid duration exactly — its end stays far from any beat.
+    assert w.duration_frames == 50
+    w_end = track.span_of('w')[1]
+    assert min(abs(w_end - b) for b in beats) > 1 / 24
+    # From y onward every boundary lands on a beat in the new arrangement.
+    assert track.span_of('y')[1] == pytest.approx(3.917, abs=1 / 24)
+    assert track.span_of('x')[1] == pytest.approx(round(155 / 24, 3), abs=1 / 24)
+    assert track.span_of('z')[1] == pytest.approx(9.0, abs=1 / 24)
+
+
+def test_snap_is_noop_when_boundaries_already_on_beats() -> None:
+    # Evenly spaced beats and durations that are exact multiples of the
+    # interval: any permutation keeps boundaries on-grid, so nothing changes.
+    beats = [i * 0.5 for i in range(9)]  # 0 .. 4.0
+    plan = plan_with(seg('a', 1.0), seg('b', 1.5), seg('c', 1.5))
+
+    assert move_segment(plan, 0, 2, 0) is True   # c first: 0, 1.5, 3.0, 4.0
+    track = plan.tracks[0]
+    assert _ends_on_beats(track, beats)
+    before = [s.duration_frames for s in track.segments]
+    assert snap_track_to_beats(plan, 0, beats) is False
+    assert [s.duration_frames for s in track.segments] == before
+
+
+def test_snap_skips_beat_that_would_squash_segment() -> None:
+    # y's nearest beat (0.4) would leave it under MIN_DURATION, so the next
+    # viable one (1.2) is used; z then runs past the last beat and keeps its
+    # duration untouched rather than being stretched back onto an old beat.
+    beats = [0.0, 0.4, 1.2]
+    y = fseg('y', 14)   # ~0.583s — nearest beat 0.4 is too close to the start
+    z = fseg('z', 48)   # 2.0s
+    plan = plan_with(z, y)
+
+    assert move_segment(plan, 0, 1, 0) is True   # y first
+    assert snap_track_to_beats(plan, 0, beats) is True
+    track = plan.tracks[0]
+    assert [s.id for s in track.segments] == ['y', 'z']
+    # y locks onto beat 1.2 (29 frames); z is left as it was.
+    assert y.duration_frames == 29
+    assert track.span_of('y') == (0.0, round(29 / 24, 3))
+    assert z.duration_frames == 48
+
+
+def test_snap_rejects_empty_beats_and_bad_track() -> None:
+    plan = plan_with(seg('a', 1.0), seg('b', 1.0))
+    assert snap_track_to_beats(plan, 0, []) is False
+    assert snap_track_to_beats(plan, 5, [0.0, 1.0]) is False

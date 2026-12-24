@@ -50,7 +50,7 @@ Librosa pulls in: scipy, soundfile, numba, scikit-learn, pooch, and others (~150
 ## Future Work
 - **Downbeat detection**: Use librosa's `librosa.beat.plp` for actual downbeat estimation instead of the every-4th-beat heuristic.
 - **Waveform display**: Draw the audio waveform on the audio track row (mentioned in README TODOs).
-- **Reorder snapping**: Snap drag-reorder slot boundaries to beats too (currently only edge-resize snaps).
+
 
 ## Phase 2: Snap to Beat (done)
 - **"Snap to Beat" toggle** in the timeline toolbar (next to Duplicate/Insert/Delete);
@@ -73,6 +73,14 @@ Librosa pulls in: scipy, soundfile, numba, scikit-learn, pooch, and others (~150
   locks to the nearest detected beat (`beat_snapped_duration()` in `backend/beats.py`,
   using the median inter-beat interval so a stray detection glitch can't skew it);
   with evenly spaced beats and an on-grid start that's exactly 4 intervals.
+- **Reorder snapping**: when "Snap to Beat" is on and beats are loaded, dropping a
+  drag-reorder re-locks the boundaries from the first affected slot onward
+  (`snap_track_to_beats()` in `backend/plan_ops.py`): each segment's duration is
+  adjusted so its end lands on the nearest detected beat in its new position. Slots
+  before the move keep their durations exactly, even when off-grid. A beat that would
+  squash a segment below MIN_DURATION is skipped for the next viable one; segments
+  running past the last beat keep their duration. Durations stay frame-quantized, so
+  boundaries can be off by at most half a frame — same caveat as edge-resize.
 
 ## Phase 3: Finder file drops (done)
 - **Drag any file from Finder** onto a timeline segment to assign it as that segment's clip.

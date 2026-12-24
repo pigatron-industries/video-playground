@@ -38,6 +38,7 @@ from backend.plan_ops import (
     move_segment,
     remove_segment,
     resize_segment,
+    snap_track_to_beats,
 )
 from backend.queue import render_queue
 from backend.render import (
@@ -892,9 +893,17 @@ def build_page() -> None:
                 return
             plan = load_plan()
             t_idx = int(e.args['track'])
+            from_idx = int(e.args['from'])
             to_idx = int(e.args['to'])
-            if not move_segment(plan, t_idx, int(e.args['from']), to_idx):
+            if not move_segment(plan, t_idx, from_idx, to_idx):
                 return
+            # Beat snapping: with the toggle on and beats loaded, re-lock the
+            # boundaries from the first affected slot onward so the moved
+            # segments (and everything they shifted) land back on the music in
+            # their new positions. Slots before the move keep their durations.
+            if state['snap_beats'] and state.get('beats'):
+                snap_track_to_beats(plan, t_idx, state['beats']['beats'],
+                                    start_idx=min(from_idx, to_idx))
             save_plan(plan)
             push_timeline(plan)
             select(t_idx, plan.tracks[t_idx].segments[to_idx].id)

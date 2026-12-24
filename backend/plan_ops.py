@@ -128,6 +128,47 @@ def move_segment(plan: RenderPlan, track_idx: int, from_idx: int, to_idx: int) -
     return True
 
 
+def snap_track_to_beats(plan: RenderPlan, track_idx: int, beats: list[float],
+                        start_idx: int = 0) -> bool:
+    """Re-lock boundaries on ``track_idx`` to a beat — used after a reorder.
+
+    A move permutes the segments but keeps their durations, so the cumulative
+    boundaries shift off the music's grid. From slot ``start_idx`` onward (the
+    first slot the move affected), each segment's duration is adjusted so its
+    end lands on the nearest detected beat in its new position; slots before it
+    keep their durations exactly, even when off-grid. A beat that would squash
+    a segment below MIN_DURATION is skipped for the next-nearest viable one; a
+    track running past the last beat keeps whatever it has there. Returns True
+    when any duration changed."""
+    if not (0 <= track_idx < len(plan.tracks)) or not beats:
+        return False
+    segments = plan.tracks[track_idx].segments
+    t = 0.0
+    changed = False
+    for i, seg in enumerate(segments):
+        if i < start_idx:
+            # Untouched by the move — carry its duration into the walk without
+            # re-snapping it.
+            t += seg.duration_seconds
+            continue
+        end = t + seg.duration_seconds
+        target = min(beats, key=lambda b: abs(b - end))
+        if target - t < MIN_DURATION:
+            viable = [b for b in beats if b - t >= MIN_DURATION]
+            if not viable:
+                t = end  # nothing can hold this segment — leave it as is
+                continue
+            target = min(viable, key=lambda b: abs(b - end))
+        new_frames = _seconds_to_frames(target - t, seg.fps)
+        if new_frames != seg.duration_frames:
+            seg.duration_frames = new_frames
+            changed = True
+        # Advance by the quantized duration actually displayed, so each snap is
+        # anchored to what the timeline shows rather than an idealized grid.
+        t += seg.duration_seconds
+    return changed
+
+
 def resize_segment(plan: RenderPlan, seg_id: str, duration: float) -> bool:
     """Set a segment's length. ``duration`` is in seconds (the user-facing unit);
     it's stored as an integer frame count at the segment's own frame rate. Later
