@@ -66,6 +66,52 @@ def _build_audio_bed(items: list[tuple[str, float]], out_path: Path) -> None:
     subprocess.run(args + [str(out_path)], check=True, capture_output=True)
 
 
+def _extend_beats_to_tail(y: np.ndarray, sr: int, beat_times: list[float],
+                          max_rounds: int = 5) -> list[float]:
+    """Re-run beat tracking on the audio tail when the main pass stops early.
+
+    librosa's global DP tracker can end its path before the music does — during
+    a fade-out it drops beats that are still clearly present. When the last
+    detected beat sits more than two median inter-beat intervals before the end
+    of the audio, ``beat_track`` is re-run on a slice starting a few beats
+    before the last detection (so it locks onto the same grid) and any later
+    beats are merged in. Repeats until no new beats are found or ``max_rounds``
+    is reached.
+
+    Best-effort: returns ``beat_times`` unchanged if anything goes wrong.
+    """
+    if len(beat_times) < 2:
+        return beat_times
+    gaps = [b - a for a, b in zip(beat_times, beat_times[1:]) if b > a]
+    if not gaps:
+        return beat_times
+    interval = statistics.median(gaps)
+    duration = len(y) / sr
+
+    merged = list(beat_times)
+    try:
+        import librosa
+        for _ in range(max_rounds):
+            last = merged[-1]
+            if duration - last <= 2 * interval:
+                break
+            # A few beats of context so the tail run locks onto the same phase.
+            start_t = max(0.0, last - max(4 * interval, 1.0))
+            _, frames = librosa.beat.beat_track(y=y[int(start_t * sr):], sr=sr)
+            if len(frames) == 0:
+                break
+            tail = [t + start_t for t in librosa.frames_to_time(frames, sr=sr).tolist()]
+            # Beats at or before the previous cutoff are already covered; keep
+            # only those clearly past it so the merge can't duplicate detections.
+            new = sorted(t for t in tail if t > last + 0.5 * interval)
+            if not new:
+                break
+            merged = merged + new
+    except Exception as exc:  # noqa: BLE001 — extension is best-effort
+        print(f"beat analysis: tail extension failed: {exc}")
+    return merged
+
+
 def analyze_beats(items: list[tuple[str, float]], base_dir: Path) -> dict | None:
     """Analyze the audio bed's beats and return ``{bpm, beats}`` or None on failure.
 
@@ -125,6 +171,8 @@ def analyze_beats(items: list[tuple[str, float]], base_dir: Path) -> dict | None
         else:
             bpm = float(tempo)
         beat_times = librosa.frames_to_time(beat_frames, sr=sr).tolist()
+        # The global DP tracker can stop early on fading tails — extend it.
+        beat_times = _extend_beats_to_tail(y, sr, beat_times)
         result = {
             "bpm": bpm,
             "beats": [round(t, 3) for t in beat_times],

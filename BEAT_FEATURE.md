@@ -10,6 +10,7 @@ Added beat detection to the audio track using librosa. The feature analyzes the 
 - **Audio bed building**: Concatenates audio track segments (trimmed to their segment durations) into a single m4a file via ffmpeg, mirroring the render pipeline's `_mux_audio_bed`.
 - **Decoding**: Converts the m4a bed to mono 22kHz WAV via ffmpeg for reliable librosa/soundfile loading.
 - **Caching**: Results are cached as `renders/beats.json` with a sidecar key file (`renders/beats.key`). The key is a content hash of clip identities + durations, so re-analysis only happens when the audio bed changes.
+- **Tail extension**: librosa's global DP tracker can end its path before the music does — during a fade-out it drops beats that are still clearly present. When the last detected beat sits more than two median inter-beat intervals before the end of the audio, `beat_track` is re-run on a slice starting a few beats earlier (so it locks onto the same grid) and later beats are merged in (`_extend_beats_to_tail`). Repeats until no new beats appear; best-effort, so a failure just keeps the original detections.
 - **API**:
   - `analyze_beats(items, base_dir)` → `{bpm, beats: [t0, t1, ...]}` or None
   - `load_cached_beats(base_dir, items)` → cached result if fresh, else None
@@ -80,6 +81,6 @@ Librosa pulls in: scipy, soundfile, numba, scikit-learn, pooch, and others (~150
 - Visual feedback: the target block gets the same dashed highlight during the drag as Media-tab clips do.
 
 ## Testing
-- Unit tests for cache logic, key generation, and plan extraction (`tests/test_beats.py`).
+- Unit tests for cache logic, key generation, plan extraction, and tail extension (`tests/test_beats.py`).
 - Integration test with real audio fixture (120 BPM percussive pattern) verifies end-to-end analysis.
 - All 141 existing tests continue to pass.

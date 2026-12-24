@@ -7,6 +7,7 @@ import pytest
 
 from backend.beats import (
     _audio_strip_key,
+    _extend_beats_to_tail,
     analyze_beats,
     audio_items_from_plan,
     beat_snapped_duration,
@@ -147,6 +148,105 @@ def test_beat_snapped_duration_custom_count() -> None:
     """n_beats scales the span."""
     beats = [i * 0.5 for i in range(20)]
     assert beat_snapped_duration(beats, 0.0, n_beats=8) == pytest.approx(4.0)
+
+
+# ---- _extend_beats_to_tail ---------------------------------------------------
+
+def test_extend_beats_reruns_when_track_ends_early(monkeypatch) -> None:
+    """Main pass stops well before the audio end → tail re-runs merge later beats."""
+    import numpy as np
+    import librosa
+
+    sr = 10  # tiny sample rate keeps the slice math obvious
+    y = np.zeros(20 * sr)                        # 20 s of audio
+    main = [i * 0.5 for i in range(21)]          # beats 0.0 .. 10.0, interval 0.5
+
+    # Identity frames_to_time so beat_track can return times directly.
+    monkeypatch.setattr(librosa, 'frames_to_time',
+                        lambda frames, sr=None: np.asarray(frames, dtype=float))
+
+    calls = []
+
+    def fake_beat_track(y=None, sr=None, **kwargs):
+        slice_dur = len(y) / sr
+        calls.append(slice_dur)
+        if slice_dur == 12.0:   # first tail run starts at t=8.0 (last - 4*interval)
+            return 136.0, np.arange(2.5, 7.6, 0.5)   # absolute 10.5 .. 15.5
+        if slice_dur == 6.5:    # second run starts at t=13.5 (last - 4*interval)
+            return 136.0, np.arange(2.5, 6.1, 0.5)   # absolute 16.0 .. 19.5
+        return 136.0, np.array([])
+
+    monkeypatch.setattr(librosa.beat, 'beat_track', fake_beat_track)
+
+    out = _extend_beats_to_tail(y, sr, main)
+
+    # Two rounds: the first extends to 15.5 s, the second to 19.5 s; then the
+    # remaining tail (0.5 s) is within two intervals of the end, so it stops.
+    assert calls == [12.0, 6.5]
+    expected = main + list(np.arange(10.5, 19.6, 0.5))
+    assert out == pytest.approx(expected)
+
+
+def test_extend_beats_skipped_when_tail_is_short(monkeypatch) -> None:
+    """Last beat within two intervals of the end → no re-run at all."""
+    import numpy as np
+    import librosa
+
+    sr = 10
+    y = np.zeros(12 * sr)
+    main = [i * 0.5 for i in range(23)]          # ends at 11.0; only 1.0 s of tail
+
+    def boom(**kwargs):
+        raise AssertionError('beat_track should not be called')
+
+    monkeypatch.setattr(librosa.beat, 'beat_track', boom)
+    assert _extend_beats_to_tail(y, sr, main) == main
+
+
+def test_extend_beats_no_new_beats(monkeypatch) -> None:
+    """Tail run finds nothing (e.g. true silence) → beats unchanged."""
+    import numpy as np
+    import librosa
+
+    sr = 10
+    y = np.zeros(20 * sr)
+    main = [i * 0.5 for i in range(21)]          # ends at 10.0, 10 s of tail left
+
+    monkeypatch.setattr(librosa, 'frames_to_time',
+                        lambda frames, sr=None: np.asarray(frames, dtype=float))
+    monkeypatch.setattr(librosa.beat, 'beat_track',
+                        lambda y=None, sr=None, **kwargs: (136.0, np.array([])))
+
+    assert _extend_beats_to_tail(y, sr, main) == main
+
+
+def test_extend_beats_too_few_beats(monkeypatch) -> None:
+    """Fewer than two beats → no interval to work with, returned unchanged."""
+    import numpy as np
+    import librosa
+
+    def boom(**kwargs):
+        raise AssertionError('beat_track should not be called')
+
+    monkeypatch.setattr(librosa.beat, 'beat_track', boom)
+    assert _extend_beats_to_tail(np.zeros(100), 10, []) == []
+    assert _extend_beats_to_tail(np.zeros(100), 10, [1.0]) == [1.0]
+
+
+def test_extend_beats_failure_is_best_effort(monkeypatch) -> None:
+    """A failing tail run keeps the original beats instead of losing them."""
+    import numpy as np
+    import librosa
+
+    sr = 10
+    y = np.zeros(20 * sr)
+    main = [i * 0.5 for i in range(21)]
+
+    def boom(y=None, sr=None, **kwargs):
+        raise RuntimeError('librosa exploded')
+
+    monkeypatch.setattr(librosa.beat, 'beat_track', boom)
+    assert _extend_beats_to_tail(y, sr, main) == main
 
 
 # Integration test with real audio — skipped unless a fixture file exists.
