@@ -129,13 +129,33 @@ never clobbers an earlier take — previous takes stay reachable via the
 segment's history. The last opened folder is remembered in a config file and
 restored on launch.
 
+## API for AI / script-driven editing
+The `/api/*` routes double as an editing interface — everything the timeline UI
+does is available over HTTP, so an AI client (or any script) can read the
+timeline and edit it while you watch:
+
+- `GET /api/projects/state` — open project folder + full plan
+- `GET /api/projects/beats?analyze=true` — cached beat analysis (`bpm`, beats,
+  energy sections, structural boundaries), or run the librosa pass on demand
+- `POST /api/projects/tracks/{i}/segments` — insert a segment (`before_id?`,
+  `duration?`; with Snap to Beat on and beats cached it spans 4 beats)
+- `POST /api/projects/tracks/{i}/fill` — append segments up to `target_end`
+- `PATCH /api/segments/{id}` — set `duration` (seconds), `prompt`, `mirror`
+- `DELETE /api/segments/{id}`, `POST /api/segments/{id}/duplicate`
+
+Edits mutate the same in-memory plan the UI uses and are saved to
+`timeline.json`; an open page picks them up within ~0.5 s via its live-refresh
+timer (it fingerprints the layout and beat cache, so internal edits never cause
+a redundant redraw).
+
 ## Tests
 ```bash
 .venv/bin/python -m pytest tests/ -q
 ```
 Covers the track model + legacy migration, all plan_ops edits (including
-track-scoping rules), arrow-key navigation helpers, track-count resizing, and
-the rendered-composite pipeline (layout/key rules + mocked ffmpeg commands).
+track-scoping rules), arrow-key navigation helpers, track-count resizing, the
+rendered-composite pipeline (layout/key rules + mocked ffmpeg commands), and
+the REST editing endpoints (`tests/test_api_editing.py`).
 
 ## Known gaps / TODOs
 - The final output doesn't composite tracks yet: `concat` still lays every

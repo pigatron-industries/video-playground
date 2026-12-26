@@ -244,6 +244,16 @@ def thumbs_payload(plan: RenderPlan) -> dict[str, str]:
     return {s.id: url for s in all_segments(plan) if (url := clip_url(s))}
 
 
+def layout_key(plan: RenderPlan) -> str:
+    """Compact fingerprint of everything the timeline canvas draws. The live
+    refresh timer compares it against the last pushed state, so edits made
+    outside this page's handlers (e.g. through the REST API by an AI client)
+    are noticed and redrawn — while internal pushes update it themselves and
+    never trigger a redundant reload."""
+    return json.dumps([tracks_payload(plan), statuses_payload(plan),
+                       thumbs_payload(plan)], sort_keys=True)
+
+
 def clip_url(seg: Segment) -> str | None:
     """URL of a segment's rendered/uploaded clip, or None when it has none yet.
     Clips are content-addressed (<sha256>.mp4); fall back to the legacy
@@ -420,6 +430,12 @@ def build_page() -> None:
             'beats': None,           # beats currently on the ruler ({bpm, beats} | None)
             'energy': None,          # energy banding on the ruler strip ({sections} | None)
             'structure': None,       # structural section boundaries ({boundaries} | None)
+            # Fingerprints of what's been pushed to the widgets (see layout_key
+            # and push_beats): the live refresh timer compares them against the
+            # current state so edits made outside this page — through the REST
+            # API, e.g. by an AI client — show up without any handler wiring.
+            'layout_blob': None,
+            'beats_blob': None,
         }
 
         def is_open() -> bool:
@@ -598,6 +614,10 @@ def build_page() -> None:
             state['structure'] = (structure
                                   if (structure and structure.get('boundaries')) else None)
             timeline.set_structure(state['structure'])
+            # Record what was pushed so the live refresh timer can tell whether
+            # the analysis cache changed underneath us (e.g. an API-triggered
+            # re-analysis) without pushing the same result twice.
+            state['beats_blob'] = json.dumps(beats, sort_keys=True) if beats else None
 
         def _analysis_summary(result: dict, verb: str) -> str:
             """One-line summary of an analysis result for the notify toast."""
@@ -784,6 +804,7 @@ def build_page() -> None:
 
         def push_timeline(plan: RenderPlan) -> None:
             """Python-initiated change: send the whole layout to the widget."""
+            state['layout_blob'] = layout_key(plan)
             timeline.load(
                 tracks_payload(plan),
                 statuses=statuses_payload(plan),
@@ -1938,10 +1959,24 @@ def build_page() -> None:
         # compositor the same treatment — it dedupes on the payload, so a render
         # finishing in the background shows up here without any handler — and run
         # the debounced composite-preview scheduler (see schedule_composite_render).
+        # Also watch for edits made outside this page: the REST API mutates the
+        # same shared plan (e.g. an AI client inserting segments), so a changed
+        # layout fingerprint redraws the timeline, and a changed/missing beat
+        # cache re-syncs the ruler.
         def refresh_live_panels() -> None:
             refresh_queue_panel()
             refresh_media_panel()
             plan = load_plan() if is_open() else None
+            if plan is not None:
+                key = layout_key(plan)
+                if key != state['layout_blob']:
+                    push_timeline(plan)  # external edit — redraw the canvas
+            base = active_folder()
+            items = audio_items_from_plan(plan) if plan is not None else []
+            cached = load_cached_beats(base, items) if items and base is not None else None
+            blob = json.dumps(cached, sort_keys=True) if cached is not None else None
+            if blob != state['beats_blob']:
+                push_beats(cached)  # analysis appeared/changed/cleared elsewhere
             schedule_composite_render(plan)
             push_compositor(plan)
 

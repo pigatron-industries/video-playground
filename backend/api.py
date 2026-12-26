@@ -1,12 +1,98 @@
 from fastapi import APIRouter, HTTPException, UploadFile
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
 
+from backend.beats import (analyze_beats, audio_items_from_plan,
+                           beat_snapped_duration, load_cached_beats)
 from backend.models import OpenProjectRequest, RenderPlan, Segment
+from backend.plan_ops import (DEFAULT_DURATION, add_segment, assign_clip,
+                              duplicate_segment, fill_track, remove_segment,
+                              resize_segment)
 from backend.queue import render_queue
 from backend.render import concat_segments
-from backend.storage import active_folder, load_plan, project_dir, save_clip, save_image, save_plan, set_active_folder
+from backend.storage import (active_folder, load_plan, project_dir, save_clip,
+                             save_image, save_plan, set_active_folder)
 
 router = APIRouter()
+
+
+# ---------------------------------------------------------------------------
+# Request bodies for the AI/editing endpoints below. Durations are always in
+# seconds (the user-facing unit); they're stored as integer frames by plan_ops.
+# ---------------------------------------------------------------------------
+class InsertSegmentRequest(BaseModel):
+    """Insert one new segment into a track. ``before_id`` places it before that
+    segment (append when None). ``duration`` is optional: with beat snapping on
+    (the request's flag, else the project's Snap to Beat preference) and fresh
+    beats cached, a new segment spans 4 beats ending on a detected beat — the
+    same rule the timeline's Insert button uses; otherwise it falls back to the
+    default duration. ``clip`` is an absolute filesystem path: the file is stored
+    content-addressed in clips/ and assigned to the new segment in one call, so
+    you can go from "here's a video file" to "playable timeline block" without a
+    second request."""
+    before_id: str | None = None
+    duration: float | None = None
+    snap_to_beats: bool | None = None
+    clip: str | None = None
+
+
+class FillTrackRequest(BaseModel):
+    """Append segments until the track reaches ``target_end`` seconds. Beat
+    snapping follows the same rule as InsertSegmentRequest."""
+    target_end: float
+    snap_to_beats: bool | None = None
+
+
+class SegmentUpdateRequest(BaseModel):
+    """Edit a segment in place; only the fields present are changed.
+    ``clip`` is a content-addressed filename in clips/ (as returned by the
+    upload endpoints) — assigning it makes the segment playable straight away,
+    the same as dropping a file onto its timeline block."""
+    duration: float | None = None
+    prompt: str | None = None
+    mirror: bool | None = None
+    clip: str | None = None
+
+
+def _seg_payload(seg: Segment) -> dict:
+    """A segment as JSON for API responses — its fields plus the derived
+    ``duration_seconds`` (a pydantic property, so not serialized by default)."""
+    return {**seg.model_dump(), "duration_seconds": seg.duration_seconds}
+
+
+def _require_project() -> RenderPlan:
+    """The open project's plan, or a 400 when no folder is open (load_plan
+    raises via project_dir — this just gives the editing routes one check)."""
+    if active_folder() is None:
+        raise HTTPException(400, "No project folder open")
+    return load_plan()
+
+
+def _cached_beats(plan: RenderPlan) -> dict | None:
+    """The fresh cached beat analysis for the plan's audio track, or None when
+    there's no audio track / nothing analyzed yet."""
+    base = active_folder()
+    if base is None:
+        return None
+    items = audio_items_from_plan(plan)
+    return load_cached_beats(base, items) if items else None
+
+
+def _resolve_track(plan: RenderPlan, track_idx: int):
+    if not (0 <= track_idx < len(plan.tracks)):
+        raise HTTPException(404, f"No track {track_idx} in the open project")
+    return plan.tracks[track_idx]
+
+
+def _snap_duration(plan: RenderPlan, start: float, override: bool | None) -> float | None:
+    """Beat-snapped duration for a segment starting at ``start``, or None when
+    snapping is off / no beats are cached. ``override`` (the request's flag)
+    wins over the project's Snap to Beat preference."""
+    snap = plan.snap_to_beats if override is None else override
+    if not snap:
+        return None
+    beats = (_cached_beats(plan) or {}).get('beats') or []
+    return beat_snapped_duration(beats, start) if beats else None
 
 
 # ---------------------------------------------------------------------------
@@ -164,6 +250,132 @@ def concat_project() -> dict:
         raise HTTPException(400, "The video tracks have no segments")
     final_path = concat_segments(plan)
     return {"output_path": str(final_path)}
+
+
+# ---------------------------------------------------------------------------
+# Timeline editing — the same operations the UI performs through plan_ops, so
+# an AI client (or any HTTP caller) can read the timeline and edit it directly.
+# Edits mutate the shared in-memory plan and save; the open page picks them up
+# via its live-refresh timer (see frontend/app.py's refresh_live_panels).
+# ---------------------------------------------------------------------------
+@router.get("/projects/beats")
+def get_beats(analyze: bool = False) -> dict:
+    """The project's beat analysis: ``{bpm, beats, energy, structure}`` from the
+    cache, or ``result: null`` when nothing has been analyzed (or the audio bed
+    changed since). Pass ``analyze=true`` to run the librosa pass now — it runs
+    on a worker thread (this is a sync route) and caches its result."""
+    plan = _require_project()
+    base = active_folder()
+    items = audio_items_from_plan(plan)
+    result = load_cached_beats(base, items) if items else None
+    if result is None and analyze:
+        if not items:
+            raise HTTPException(400, "The project has no rendered audio segments to analyze")
+        result = analyze_beats(items, base)
+    return {"result": result, "onset": plan.beat_onset}
+
+
+@router.post("/projects/tracks/{track_idx}/segments")
+def insert_track_segment(track_idx: int, req: InsertSegmentRequest) -> dict:
+    """Insert one new segment into a track — before ``before_id``, or appended
+    when it's None. With ``clip`` (an absolute filesystem path), the file is
+    stored content-addressed in clips/ and assigned to the new segment in the
+    same call, so you get a playable block in one request. Returns the created
+    segment."""
+    plan = _require_project()
+    track = _resolve_track(plan, track_idx)
+    if req.before_id is not None and track.index_of(req.before_id) is None:
+        raise HTTPException(404, f"No segment {req.before_id} on track {track_idx}")
+
+    duration = req.duration
+    if duration is None:
+        # No explicit length: snap to the beat grid when that's asked for and
+        # beats are cached (the Insert button's rule), else the default.
+        start = (track.span_of(req.before_id)[0] if req.before_id is not None
+                 else track.duration)
+        duration = _snap_duration(plan, start, req.snap_to_beats)
+    seg = add_segment(plan, track_idx, before_id=req.before_id,
+                      duration=duration if duration is not None else DEFAULT_DURATION)
+
+    # One-call clip assignment: store the file content-addressed and wire it up.
+    if req.clip:
+        from pathlib import Path
+        src = Path(req.clip).expanduser()
+        if not src.is_file():
+            raise HTTPException(404, f"Clip file not found: {req.clip}")
+        dest = save_clip(src)
+        assign_clip(seg, str(dest))
+
+    save_plan(plan)
+    return {"segment": _seg_payload(seg)}
+
+
+@router.post("/projects/tracks/{track_idx}/fill")
+def fill_track_endpoint(track_idx: int, req: FillTrackRequest) -> dict:
+    """Append empty segments until the track reaches ``target_end`` seconds —
+    the timeline Fill button's operation. Each new segment spans 4 beats when
+    beat snapping applies and beats are cached; the last is trimmed so the
+    track ends exactly at ``target_end``."""
+    plan = _require_project()
+    track = _resolve_track(plan, track_idx)
+    snap = plan.snap_to_beats if req.snap_to_beats is None else req.snap_to_beats
+    beats = ((_cached_beats(plan) or {}).get('beats') or None) if snap else None
+    added = fill_track(plan, track_idx, req.target_end, beats=beats)
+    save_plan(plan)
+    return {"added": [s.id for s in added], "count": len(added),
+            "track_duration": track.duration}
+
+
+@router.patch("/projects/segments/{segment_id}")
+def update_segment(segment_id: str, req: SegmentUpdateRequest) -> dict:
+    """Edit a segment: ``duration`` (seconds — later segments on its track shift
+    automatically), ``prompt`` and/or ``mirror``. Only present fields change."""
+    plan = _require_project()
+    seg = plan.find(segment_id)
+    if seg is None:
+        raise HTTPException(404, f"No segment {segment_id} in the open project")
+    changed = False
+    if req.duration is not None:
+        changed = resize_segment(plan, segment_id, req.duration) or changed
+    if req.prompt is not None and req.prompt != seg.prompt:
+        seg.prompt = req.prompt
+        changed = True
+    if req.mirror is not None and req.mirror != seg.mirror:
+        seg.mirror = req.mirror
+        changed = True
+    if req.clip is not None:
+        clip_path = project_dir() / "clips" / req.clip
+        if not clip_path.exists():
+            raise HTTPException(404, f"No clip {req.clip} in the project's clips/")
+        assign_clip(seg, str(clip_path))
+        changed = True
+    if changed:
+        save_plan(plan)
+    return {"segment": _seg_payload(plan.find(segment_id))}
+
+
+@router.delete("/projects/segments/{segment_id}")
+def delete_segment(segment_id: str) -> dict:
+    """Remove a segment; later segments on its track slide back to fill its
+    time. Returns the index it occupied."""
+    plan = _require_project()
+    idx = remove_segment(plan, segment_id)
+    if idx is None:
+        raise HTTPException(404, f"No segment {segment_id} in the open project")
+    save_plan(plan)
+    return {"removed_index": idx}
+
+
+@router.post("/projects/segments/{segment_id}/duplicate")
+def duplicate_segment_endpoint(segment_id: str) -> dict:
+    """Insert a copy of the segment (prompt, frames, clip + earlier takes)
+    immediately after it on the same track."""
+    plan = _require_project()
+    copy = duplicate_segment(plan, segment_id)
+    if copy is None:
+        raise HTTPException(404, f"No segment {segment_id} in the open project")
+    save_plan(plan)
+    return {"segment": _seg_payload(copy)}
 
 
 @router.get("/health")
