@@ -8,12 +8,17 @@ import pytest
 from backend.beats import (
     _audio_strip_key,
     _CACHE_VERSION,
+    _drop_similar_boundaries,
+    _energy_sections,
     _extend_beats_to_head,
     _extend_beats_to_tail,
+    _merge_short_runs,
+    _structural_boundaries,
     analyze_beats,
     audio_items_from_plan,
     beat_snapped_duration,
     load_cached_beats,
+    save_beat_onset,
 )
 from backend.models import RenderPlan, Segment, Track
 
@@ -118,6 +123,67 @@ def test_analyze_beats_no_items(tmp_path: Path) -> None:
     """Empty items list → None."""
     (tmp_path / 'renders').mkdir()
     assert analyze_beats([], tmp_path) is None
+
+
+# ---- save_beat_onset ---------------------------------------------------------
+
+def _write_beat_cache(tmp_path: Path, result: dict, key: str = 'testkey') -> None:
+    """Write a fresh-versioned beats.json cache (with matching sidecar) for the
+    given result."""
+    renders = tmp_path / 'renders'
+    renders.mkdir(exist_ok=True)
+    (renders / 'beats.json').write_text(
+        json.dumps({'v': _CACHE_VERSION, 'result': result}))
+    (renders / 'beats.key').write_text(key)
+
+
+def test_save_beat_onset_writes_and_loads(tmp_path: Path) -> None:
+    """The chosen onset index lands in the cache and survives a reload."""
+    items = [('/fake/clip.mp3', 10.0)]
+    key = _audio_strip_key(items)
+    _write_beat_cache(tmp_path, {'bpm': 120.0, 'beats': [0.5, 1.0, 1.5, 2.0]}, key=key)
+
+    assert save_beat_onset(tmp_path, 2) is True
+
+    # The cache now carries the onset; a plain read sees it too.
+    cache = tmp_path / 'renders' / 'beats.json'
+    data = json.loads(cache.read_text())
+    assert data['result']['onset'] == 2
+    loaded = load_cached_beats(tmp_path, items)
+    assert loaded is not None and loaded['onset'] == 2
+
+
+def test_save_beat_onset_clamps_index(tmp_path: Path) -> None:
+    """An out-of-range index clamps into the beat list."""
+    _write_beat_cache(tmp_path, {'bpm': 120.0, 'beats': [0.5, 1.0]})
+    assert save_beat_onset(tmp_path, 99) is True
+    data = json.loads((tmp_path / 'renders' / 'beats.json').read_text())
+    assert data['result']['onset'] == 1
+    assert save_beat_onset(tmp_path, -5) is True
+    data = json.loads((tmp_path / 'renders' / 'beats.json').read_text())
+    assert data['result']['onset'] == 0
+
+
+def test_save_beat_onset_no_cache(tmp_path: Path) -> None:
+    """No cache file → False, nothing written."""
+    (tmp_path / 'renders').mkdir()
+    assert save_beat_onset(tmp_path, 1) is False
+    assert not (tmp_path / 'renders' / 'beats.json').exists()
+
+
+def test_save_beat_onset_old_version(tmp_path: Path) -> None:
+    """A cache from an older analysis version → False."""
+    renders = tmp_path / 'renders'
+    renders.mkdir()
+    (renders / 'beats.json').write_text(
+        json.dumps({'v': _CACHE_VERSION - 1, 'result': {'bpm': 120.0, 'beats': [0.5]}}))
+    assert save_beat_onset(tmp_path, 0) is False
+
+
+def test_save_beat_onset_no_beats(tmp_path: Path) -> None:
+    """A result with an empty beat list (energy-only analysis) → False."""
+    _write_beat_cache(tmp_path, {'bpm': None, 'beats': []})
+    assert save_beat_onset(tmp_path, 0) is False
 
 
 # ---- beat_snapped_duration -------------------------------------------------
@@ -453,6 +519,156 @@ def test_extend_beats_failure_is_best_effort(monkeypatch) -> None:
     assert _extend_beats_to_tail(y, sr, main) == main
 
 
+# ---- _merge_short_runs --------------------------------------------------------
+
+def test_merge_short_runs_absorbs_into_longer_neighbour() -> None:
+    """A sub-minimum run merges into its longer neighbour."""
+    runs = [[0.0, 5.0, 'low'], [5.0, 5.3, 'high'], [5.3, 9.0, 'mid']]
+    out = _merge_short_runs(runs, 1.0)
+    # The 0.3 s blip is absorbed by the longer (left, 5 s vs 3.7 s) neighbour.
+    assert out == [[0.0, 5.3, 'low'], [5.3, 9.0, 'mid']]
+
+
+def test_merge_short_runs_first_run_merges_into_next() -> None:
+    """A short run at the start extends the only neighbour rightwards."""
+    runs = [[0.0, 0.5, 'high'], [0.5, 9.0, 'low']]
+    assert _merge_short_runs(runs, 1.0) == [[0.0, 9.0, 'low']]
+
+
+def test_merge_short_runs_keeps_long_enough() -> None:
+    """Runs at or above the minimum are left alone."""
+    runs = [[0.0, 2.0, 'low'], [2.0, 3.0, 'high'], [3.0, 9.0, 'mid']]
+    assert _merge_short_runs(runs, 1.0) == runs
+
+
+# ---- _energy_sections ----------------------------------------------------------
+
+def test_energy_sections_quiet_loud_quiet() -> None:
+    """A quiet → loud → quiet envelope bands into low/high/low sections."""
+    import numpy as np
+
+    sr = 22050
+    y = np.zeros(9 * sr)
+    # Three 3 s parts; the middle one is much louder. Sine bursts so RMS sees
+    # real energy in every part (pure silence would band as nothing).
+    for start, amp in ((0.0, 0.05), (3.0, 0.8), (6.0, 0.05)):
+        i0 = int(start * sr)
+        t = np.arange(3 * sr) / sr
+        y[i0:i0 + 3 * sr] = amp * np.sin(2 * np.pi * 220 * t)
+
+    result = _energy_sections(y, sr)
+    assert result is not None
+    sections = result['sections']
+    levels = [s['level'] for s in sections]
+
+    # Contiguous coverage of the whole track.
+    assert sections[0]['start'] == pytest.approx(0.0, abs=0.1)
+    assert sections[-1]['end'] == pytest.approx(9.0, abs=0.1)
+    for a, b in zip(sections, sections[1:]):
+        assert b['start'] == pytest.approx(a['end'])
+
+    # The quiet ends read as low, the loud middle as high.
+    assert levels[0] == 'low'
+    assert levels[-1] == 'low'
+    assert 'high' in levels
+    mid = [s for s in sections if s['start'] <= 4.5 < s['end']]
+    assert mid and mid[0]['level'] == 'high'
+
+
+def test_energy_sections_silence() -> None:
+    """Pure silence → no sections."""
+    import numpy as np
+    assert _energy_sections(np.zeros(22050 * 5), 22050) is None
+
+
+def test_energy_sections_flat_loudness() -> None:
+    """Constant loudness throughout → nothing worth highlighting."""
+    import numpy as np
+    sr = 22050
+    t = np.arange(5 * sr) / sr
+    y = 0.5 * np.sin(2 * np.pi * 440 * t)
+    assert _energy_sections(y, sr) is None
+
+
+def test_energy_sections_brief_spike_doesnt_split_track() -> None:
+    """A sub-second spike is absorbed — no flickery mini-sections."""
+    import numpy as np
+    sr = 22050
+    t = np.arange(10 * sr) / sr
+    # Two-level bed so the percentiles have real spread, plus a 0.3 s spike.
+    y = np.where(t < 5.0, 0.2, 0.45) * np.sin(2 * np.pi * 440 * t)
+    spike = (t >= 7.0) & (t < 7.3)
+    y[spike] *= 5.0
+
+    result = _energy_sections(y, sr)
+    assert result is not None
+    sections = result['sections']
+    assert sections[0]['start'] == pytest.approx(0.0, abs=0.1)
+    assert sections[-1]['end'] == pytest.approx(10.0, abs=0.1)
+    for a, b in zip(sections, sections[1:]):
+        assert b['start'] == pytest.approx(a['end'])
+    # Every section clears the 1 s minimum (the spike was merged away).
+    assert all(s['end'] - s['start'] >= 1.0 for s in sections)
+
+
+# ---- _drop_similar_boundaries --------------------------------------------------
+
+def test_drop_similar_boundaries() -> None:
+    """A boundary between two sections with identical mean features is dropped."""
+    import numpy as np
+    fps = 10.0
+    feats = np.zeros((300, 2))
+    feats[:80, 0] = 1.0      # section A (0–8 s)
+    feats[80:160, 1] = 1.0   # section B (8–16 s)
+    feats[160:240, 1] = 1.0  # section C (16–24 s) — identical to B
+    out = _drop_similar_boundaries([8.0, 16.0], feats, fps, 30.0)
+    assert out == [8.0]
+
+
+def test_drop_similar_boundaries_keeps_distinct() -> None:
+    """Distinct neighbouring sections keep their boundary."""
+    import numpy as np
+    fps = 10.0
+    feats = np.zeros((300, 2))
+    feats[:150, 0] = 1.0     # section A (0–15 s)
+    feats[150:, 1] = 1.0     # section B (15–30 s)
+    out = _drop_similar_boundaries([15.0], feats, fps, 30.0)
+    assert out == [15.0]
+
+
+# ---- _structural_boundaries ----------------------------------------------------
+
+def test_structural_boundaries_finds_transition() -> None:
+    """A tone change (220 Hz → 660 Hz) produces a boundary near the switch."""
+    import numpy as np
+    sr = 22050
+
+    def tone(freq: float, dur: float) -> np.ndarray:
+        t = np.arange(int(dur * sr)) / sr
+        return 0.6 * np.sin(2 * np.pi * freq * t)
+
+    y = np.concatenate([tone(220.0, 12.0), tone(660.0, 12.0)])
+    bounds = _structural_boundaries(y, sr)
+    assert len(bounds) >= 1
+    assert any(abs(t - 12.0) <= 3.0 for t in bounds)
+
+
+def test_structural_boundaries_constant_tone() -> None:
+    """A featureless constant tone has no structure to find."""
+    import numpy as np
+    sr = 22050
+    t = np.arange(30 * sr) / sr
+    y = 0.5 * np.sin(2 * np.pi * 440 * t)
+    assert _structural_boundaries(y, sr) == []
+
+
+def test_structural_boundaries_short_audio() -> None:
+    """Audio too short for the comparison window + min gap → no boundaries."""
+    import numpy as np
+    y = np.zeros(22050 * 3)
+    assert _structural_boundaries(y, 22050) == []
+
+
 # Integration test with real audio — skipped unless a fixture file exists.
 @pytest.mark.skipif(not Path('tests/fixtures/test_audio.mp3').exists(),
                     reason='test fixture not present')
@@ -475,6 +691,77 @@ def test_analyze_beats_real_audio(tmp_path: Path) -> None:
     assert len(result['beats']) > 0
     assert all(isinstance(t, float) for t in result['beats'])
 
+    # Energy banding rides along with the same result. The fixture is a uniform
+    # percussion loop (constant loudness), so None is expected there — what
+    # matters is that any sections it does produce are well-formed.
+    energy = result.get('energy')
+    if energy is not None:
+        assert energy['sections']
+        for sec in energy['sections']:
+            assert sec['level'] in ('low', 'mid', 'high')
+            assert sec['end'] > sec['start']
+
     # Cache should now be fresh.
     cached = load_cached_beats(tmp_path, items)
     assert cached == result
+
+
+# Integration test for energy banding on audio with real dynamics — generated
+# with ffmpeg so it doesn't depend on a fixture file.
+def test_analyze_beats_energy_end_to_end(tmp_path: Path) -> None:
+    """A quiet → loud → quiet bed comes back with low/high/low sections."""
+    import subprocess
+
+    (tmp_path / 'renders').mkdir()
+    clip = tmp_path / 'dynamics.mp3'
+    # 9 s: quiet 0–3 s, loud 3–6 s, quiet 6–9 s (220 Hz tone throughout).
+    # The expression is quoted and its commas escaped for the filtergraph syntax.
+    expr = ("'0.05*sin(2*PI*220*t)*lt(t\\,3)"
+            "+0.8*sin(2*PI*220*t)*between(t\\,3\\,6)"
+            "+0.05*sin(2*PI*220*t)*gt(t\\,6)'")
+    subprocess.run(['ffmpeg', '-y', '-f', 'lavfi', '-i', f'aevalsrc={expr}:d=9',
+                    '-ar', '44100', str(clip)], check=True, capture_output=True)
+
+    items = [(str(clip), 9.0)]
+    result = analyze_beats(items, tmp_path)
+    assert result is not None
+
+    energy = result.get('energy')
+    assert energy and energy['sections']
+    sections = energy['sections']
+    levels = [s['level'] for s in sections]
+    assert levels[0] == 'low'
+    assert levels[-1] == 'low'
+    mid = [s for s in sections if s['start'] <= 4.5 < s['end']]
+    assert mid and mid[0]['level'] == 'high'
+
+    # The result is cached like the beat-only path.
+    assert load_cached_beats(tmp_path, items) == result
+
+
+# Integration test for structural segmentation on audio with a real change —
+# generated with ffmpeg so it doesn't depend on a fixture file.
+def test_analyze_beats_structure_end_to_end(tmp_path: Path) -> None:
+    """A low-tone → high-tone bed comes back with a boundary near the switch."""
+    import subprocess
+
+    (tmp_path / 'renders').mkdir()
+    clip = tmp_path / 'sections.mp3'
+    # 24 s: 180 Hz tone for 0–12 s, 720 Hz tone for 12–24 s. The spectral
+    # shape change is what the segmenter keys on.
+    expr = "'0.6*sin(2*PI*180*t)*lt(t\\,12)+0.6*sin(2*PI*720*t)*gt(t\\,12)'"
+    subprocess.run(['ffmpeg', '-y', '-f', 'lavfi', '-i', f'aevalsrc={expr}:d=24',
+                    '-ar', '44100', str(clip)], check=True, capture_output=True)
+
+    items = [(str(clip), 24.0)]
+    result = analyze_beats(items, tmp_path)
+    assert result is not None
+
+    structure = result.get('structure')
+    assert structure and structure['boundaries']
+    bounds = structure['boundaries']
+    assert len(bounds) >= 1
+    assert any(abs(t - 12.0) <= 3.0 for t in bounds)
+
+    # The result is cached like the rest of the analysis.
+    assert load_cached_beats(tmp_path, items) == result

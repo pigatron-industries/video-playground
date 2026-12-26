@@ -6,16 +6,25 @@
 // the array so event track indices keep pointing at the right plan track.
 // segmentStatus / segmentPrompts / segmentThumbs are flat maps keyed by segment
 // id (ids are unique project-wide); segmentThumbs maps an id to a clip URL whose
-// first frame is drawn as a small chip on the left of the block. selected is
+// first frame is drawn as a small chip on the left of the block. beats carries
+// {bpm, beats:[t,...], onset?} for the ruler's beat ticks — ``onset`` is the
+// index of the beat that starts bar 1 (the downbeat estimate counts every 4th
+// beat from it; Cmd/Option-click a tick to set it, see 'beatonset' below); energy carries
+// {sections:[{start,end,level}]} for the loudness strip under the ruler;
+// structure carries {boundaries:[t,...]} for the dashed section-change lines. selected is
 // {track, id} or null. cursor is the playhead
 // time in seconds (or null to hide it) — dragging the ruler band moves it
 // locally and emits 'seek' (throttled while dragging, always on release).
 // Events out: 'select' ({track, id}), 'resize' ({track, id, duration}),
 // 'reorder' ({track, src_track, from, to}) — 'track'/'to' are the destination
 // row and slot; when a drag crosses rows, 'src_track' differs from 'track'.
-// 'seek' ({t}), 'clipdrop' ({track, id, name}),
-// 'filedrop' ({track, id, names}) — names are the stored clip filenames in drop
-// order; Python assigns them to the target segment and each one to its right.
+// 'seek' ({t}), 'beatonset' ({index, t}) — Cmd/Option-click on a beat tick marks
+// that detected beat as the onset (bar 1); Python remembers it and re-phases the
+// downbeat ticks from there. 'clipdrop' ({track, id, name}),
+// 'filedrop' ({track, id, names, slot}) — names are the stored clip filenames in drop
+// order; Python assigns them to the target segment and each one to its right. When
+// an OS file drag hovers near a slot boundary (``slot`` set), dropping instead
+// creates one new segment per file inserted at that point on the track.
 // Continuous mousemove while dragging stays local to the widget; only settled
 // actions (mouseup after a drag, clicking) emit events — seeks are the
 // exception, streamed so the compositor preview can follow the scrub.
@@ -28,6 +37,8 @@ const SEG_H = 64;
 const ROW_GAP = 12;      // vertical gap between rows
 const EDGE_TOL = 10;      // grab tolerance (px) for a segment's right edge
 const SNAP_TOL_PX = 12;   // beat-snap radius (px): edges within this of a beat lock to it
+const ONSET_TOL_PX = 8;   // Cmd/Option-click radius (px) for grabbing a beat tick as the onset
+const DROP_INSERT_TOL_PX = 12; // OS file drag within this of a slot boundary inserts new segments there
 const MIN_DURATION = 0.5; // keep in sync with backend/plan_ops.py
 const MIN_VISIBLE = 30;   // the ruler always spans at least this many seconds
 const TAIL_PAD = 20;      // empty room after the last segment (seconds)
@@ -50,6 +61,15 @@ const SEG_COLORS = {
   error:     { fill: 'rgba(248,81,73,0.16)',  stroke: 'rgba(248,81,73,0.70)',  text: '#f85149' },
 };
 
+// Energy banding (the strip under the ruler): a warm intensity ramp — quiet
+// passages stay dim slate, loud ones glow red.
+const ENERGY_COLORS = {
+  low:  'rgba(100,116,139,0.45)',
+  mid:  'rgba(251,146,60,0.55)',
+  high: 'rgba(239,68,68,0.75)',
+};
+const ENERGY_BAND_H = 8;    // height of the energy strip below the ruler
+
 export default {
   template: `
     <div ref="wrap"
@@ -68,6 +88,8 @@ export default {
     segmentPrompts: { type: Object, default: () => ({}) }, // segment id -> has prompt
     segmentThumbs:  { type: Object, default: () => ({}) }, // segment id -> clip URL (thumbnail)
     beats:          { type: Object, default: null },       // {bpm, beats:[t,...]} | null
+    energy:         { type: Object, default: null },       // {sections:[{start,end,level}]} | null
+    structure:      { type: Object, default: null },       // {boundaries:[t,...]} | null
     snapToBeat:     { type: Boolean, default: false },     // snap resize edges to beats
     selected:       { type: Object, default: null },       // {track, id} | null
     cursor:         { type: Number, default: null },       // playhead time (s) | null
@@ -114,6 +136,15 @@ export default {
       // Track index whose empty tail an OS file drag hovers past its last block
       // (null otherwise) — dropping there appends one new segment per file.
       appendDropTrack: null,
+      // Slot boundary an OS file drag hovers near ({track, slot} — insert at
+      // that point) or null: dropping creates one new segment per file between
+      // the two existing segments (slot is the index to insert before; the last
+      // boundary appends).
+      fileInsert: null,
+      // Index of the beat marked as the onset (bar 1) — synced from the beats
+      // prop's ``onset`` field when Python pushes new beats. The downbeat ticks
+      // count every 4th beat from here; Cmd/Option-click a tick sets it.
+      onsetIdx: 0,
     };
   },
 
@@ -138,7 +169,11 @@ export default {
     segmentPrompts: { handler() { this.draw(); }, deep: true },
     // New clip URLs start loading off-screen; finished frames repaint the blocks.
     segmentThumbs:  { handler() { this.syncThumbs(); this.draw(); }, deep: true, immediate: true },
-    beats:          { handler() { this.draw(); } },
+    // New beats may carry a manually chosen onset index — adopt it (default 0)
+    // so the downbeat ticks re-phase from there.
+    beats:          { handler(v) { this.onsetIdx = (v && v.onset) || 0; this.draw(); } },
+    energy:         { handler() { this.draw(); } },
+    structure:      { handler() { this.draw(); } },
     selected:       { handler() { this.draw(); }, deep: true },
     cursor(v) {
       // A prop push far from the locally-scrubbed time takes over (playhead
@@ -167,9 +202,9 @@ export default {
     // document listener catches it so a cancelled (or elsewhere-dropped) drag
     // still clears the timeline's drop highlight.
     this._onDragEnd = () => {
-      if (this.clipDrop || this.appendDropTrack != null) {
+      if (this.clipDrop || this.appendDropTrack != null || this.fileInsert) {
         this.clipDrop = null; this.fileDropCount = 1;
-        this.appendDropTrack = null; this.draw();
+        this.appendDropTrack = null; this.fileInsert = null; this.draw();
       }
     };
     document.addEventListener('dragend', this._onDragEnd, true);
@@ -339,22 +374,47 @@ export default {
         ctx.fillText(t + 's', x - 8, RULER_Y - 10);
       }
 
-      // Beat markers: thin ticks at each beat time, stronger every 4th (downbeat estimate).
+      // Beat markers: thin ticks at each beat time, stronger every 4th from the
+      // onset beat (the downbeat estimate). The onset itself — set by
+      // Cmd/Option-clicking a tick — gets a bright marker with a small triangle.
       if (this.beats && this.beats.beats && this.beats.beats.length > 0) {
         ctx.save();
         ctx.strokeStyle = 'rgba(77,208,225,0.6)';  // cyan-ish to match playhead
         ctx.lineWidth = 1;
         const beatTimes = this.beats.beats;
+        const onset = this.onsetIdx;
         for (let i = 0; i < beatTimes.length; i++) {
           const t = beatTimes[i];
           if (t > rulerEnd) break;  // beats beyond the visible range
           const x = this.timeToX(t);
-          const isDownbeat = (i % 4 === 0);
-          ctx.lineWidth = isDownbeat ? 2 : 1;
-          ctx.beginPath();
-          ctx.moveTo(x, RULER_Y - (isDownbeat ? 8 : 5));
-          ctx.lineTo(x, RULER_Y + (isDownbeat ? 8 : 5));
-          ctx.stroke();
+          const isOnset = (i === onset);
+          // Downbeats count every 4th beat from the onset (mod keeps it positive
+          // for beats before the onset, which share its phase).
+          const isDownbeat = (((i - onset) % 4) + 4) % 4 === 0;
+          if (isOnset) {
+            ctx.strokeStyle = '#4dd0e1';
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            ctx.moveTo(x, RULER_Y - 11);
+            ctx.lineTo(x, RULER_Y + 11);
+            ctx.stroke();
+            // Small triangle above the ruler pointing down at the onset beat.
+            ctx.fillStyle = '#4dd0e1';
+            ctx.beginPath();
+            ctx.moveTo(x - 5, RULER_Y - 18);
+            ctx.lineTo(x + 5, RULER_Y - 18);
+            ctx.lineTo(x, RULER_Y - 12);
+            ctx.closePath();
+            ctx.fill();
+            ctx.strokeStyle = '#4dd0e1';
+          } else {
+            ctx.strokeStyle = 'rgba(77,208,225,0.6)';
+            ctx.lineWidth = isDownbeat ? 2 : 1;
+            ctx.beginPath();
+            ctx.moveTo(x, RULER_Y - (isDownbeat ? 8 : 5));
+            ctx.lineTo(x, RULER_Y + (isDownbeat ? 8 : 5));
+            ctx.stroke();
+          }
         }
         // BPM label near the start of the ruler.
         if (this.beats.bpm) {
@@ -365,8 +425,61 @@ export default {
         ctx.restore();
       }
 
+      // Energy banding: a thin strip under the ruler colouring each section by
+      // its loudness level (low/mid/high), so drops and builds are visible at a
+      // glance. Sits below the BPM label and above the first track row.
+      if (this.energy && this.energy.sections && this.energy.sections.length > 0) {
+        ctx.save();
+        const bandTop = RULER_Y + 18;
+        const bandRight = this.timeToX(rulerEnd);
+        for (const sec of this.energy.sections) {
+          const x1 = Math.max(LEFT, this.timeToX(sec.start));
+          const x2 = Math.min(bandRight, this.timeToX(sec.end));
+          if (x2 <= x1) continue;  // section outside the visible range
+          ctx.fillStyle = ENERGY_COLORS[sec.level] || ENERGY_COLORS.mid;
+          ctx.fillRect(x1, bandTop, x2 - x1, ENERGY_BAND_H);
+        }
+        // Thin dividers where one section hands over to the next.
+        ctx.strokeStyle = 'rgba(26,26,30,0.9)';
+        ctx.lineWidth = 1;
+        for (const sec of this.energy.sections) {
+          const x = this.timeToX(sec.start);
+          if (x < LEFT || x > bandRight) continue;
+          ctx.beginPath();
+          ctx.moveTo(x, bandTop);
+          ctx.lineTo(x, bandTop + ENERGY_BAND_H);
+          ctx.stroke();
+        }
+        // Gutter label so the strip's meaning is clear.
+        ctx.fillStyle = '#8b8b95';
+        ctx.font = '10px -apple-system, sans-serif';
+        ctx.fillText('Energy', 8, bandTop + ENERGY_BAND_H - 1);
+        ctx.restore();
+      }
+
       for (const row of this.visRows()) {
         this.drawTrackRow(row.tIdx, row.top);
+      }
+
+      // Structural section boundaries: thin dashed verticals across all rows at
+      // each time the music changes (verse→chorus, drop, …). Drawn over the
+      // blocks so they read as dividers between segments.
+      if (this.structure && this.structure.boundaries && this.structure.boundaries.length > 0) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(230,230,234,0.45)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 3]);
+        const rows = this.visRows();
+        const bottom = rows.length ? rows[rows.length - 1].top + SEG_H : RULER_Y;
+        for (const t of this.structure.boundaries) {
+          if (t > rulerEnd) break;  // boundaries beyond the visible range
+          const x = this.timeToX(t);
+          ctx.beginPath();
+          ctx.moveTo(x, RULER_Y);
+          ctx.lineTo(x, bottom + 4);
+          ctx.stroke();
+        }
+        ctx.restore();
       }
 
       // While edge-resizing with beat snapping on and the dragged edge is locked
@@ -570,6 +683,31 @@ export default {
         ctx.restore();
       }
 
+      // Dashed cyan insertion line while an OS file drag hovers near this row's
+      // slot boundary — dropping there creates one new segment per file between
+      // the two existing segments (pushing them right).
+      if (this.fileInsert && this.fileInsert.track === tIdx) {
+        const bx = this.timeToX(this.boundsOf(tIdx)[this.fileInsert.slot]);
+        ctx.save();
+        ctx.strokeStyle = '#4dd0e1';
+        ctx.fillStyle = '#4dd0e1';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(bx, top - 6);
+        ctx.lineTo(bx, top + SEG_H + 6);
+        ctx.stroke();
+        // Arrow head pointing down at the boundary from above.
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.moveTo(bx - 5, top - 13);
+        ctx.lineTo(bx + 5, top - 13);
+        ctx.lineTo(bx, top - 6);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+
       this.drawReorderIndicator(tIdx, top);
     },
 
@@ -707,7 +845,9 @@ export default {
       this.$emit('reorder', { track, src_track: srcTrack, from, to });
     },
     emitClipDrop(track, id, name) { this.$emit('clipdrop', { track, id, name }); },
-    emitFileDrop(track, id, names) { this.$emit('filedrop', { track, id, names }); },
+    emitFileDrop(track, id, names, slot = null) {
+      this.$emit('filedrop', { track, id, names, slot });
+    },
 
     // ---- Media-tab clip drops ----------------------------------------------
     // Video rows in the Media tab are HTML5 drag sources carrying a small JSON
@@ -767,12 +907,49 @@ export default {
       return !layout.length || x > this.timeToX(layout[layout.length - 1].end);
     },
 
+    // An OS file drag hovering within DROP_INSERT_TOL_PX of a slot boundary on
+    // the row under (x, y) -> {track, slot}: dropping there creates one new
+    // segment per file at that point — before the segment at ``slot``, pushing
+    // it and everything after it right (the last boundary appends). Null over
+    // an empty row (its append hint covers that case) or when not over any row.
+    fileInsertTargetAt(x, y) {
+      const row = this.rowAt(y);
+      if (!row) return null;
+      const layout = this.layoutOf(row.tIdx);
+      if (!layout.length) return null;  // empty row: the append hint handles it
+      const bounds = this.boundsOf(row.tIdx);
+      let best = -1, bestD = Infinity;
+      for (let k = 0; k < bounds.length; k++) {
+        const d = Math.abs(this.timeToX(bounds[k]) - x);
+        if (d < bestD) { bestD = d; best = k; }
+      }
+      return bestD <= DROP_INSERT_TOL_PX ? { track: row.tIdx, slot: best } : null;
+    },
+
     onDragOver(e) {
       // Claim any drag over a block: OS file managers vary in how they present
       // drags (Files, uri-list, or plain-text paths — XnViewMP differs between
       // single and multi selection), and the payload can't be read until drop.
       // Media-tab drags are told apart there by their JSON text/plain payload.
       const { x, y } = this.pos(e);
+      // An OS file drag near a slot boundary switches to insertion mode: the
+      // drop creates one new segment per file between the two existing ones.
+      if (this._isOsFileDrag(e)) {
+        const ins = this.fileInsertTargetAt(x, y);
+        if (ins) {
+          e.preventDefault();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+          const changed = this.clipDrop || this.appendDropTrack != null
+            || !this.fileInsert || this.fileInsert.track !== ins.track
+            || this.fileInsert.slot !== ins.slot;
+          this.clipDrop = null;
+          this.appendDropTrack = null;
+          this.fileInsert = ins;
+          if (changed) this.draw();
+          return;
+        }
+      }
+      if (this.fileInsert) { this.fileInsert = null; this.draw(); }
       const seg = this.findSegAt(x, y);
       if (!seg) {
         // A row's empty tail still claims the drag so a drop there fires (OS
@@ -813,9 +990,9 @@ export default {
     },
 
     onDragLeave() {
-      if (this.clipDrop || this.appendDropTrack != null) {
+      if (this.clipDrop || this.appendDropTrack != null || this.fileInsert) {
         this.clipDrop = null; this.fileDropCount = 1;
-        this.appendDropTrack = null; this.draw();
+        this.appendDropTrack = null; this.fileInsert = null; this.draw();
       }
     },
 
@@ -832,11 +1009,17 @@ export default {
       // still needs an existing segment to land on.
       const hasFilePayload = (files && files.length > 0) || !!uriList.trim();
       const { x, y } = this.pos(e);
-      let target = this.dropTargetAt(x, y, hasFilePayload);
+      // An OS file drag dropped near a slot boundary inserts new segments there
+      // instead of assigning onto the block under the cursor — resolved fresh,
+      // like the target below (dragover state can be stale).
+      const ins = this._isOsFileDrag(e) ? this.fileInsertTargetAt(x, y) : null;
+      let target = ins ? { track: ins.track, id: null }
+                       : this.dropTargetAt(x, y, hasFilePayload);
       if (!target) target = this.clipDrop;
       this.clipDrop = null;
       this.fileDropCount = 1;
       this.appendDropTrack = null;
+      this.fileInsert = null;
       this.draw();
       e.preventDefault();
       if (!target) return;
@@ -852,14 +1035,16 @@ export default {
         }
       }
 
-      this.processFileDrop(target, files, uriList, text);
+      this.processFileDrop(target, files, uriList, text, ins ? ins.slot : null);
     },
 
     // Upload every dropped file (real File objects via multipart, or paths from
     // a uri-list / plain-text payload read server-side) and emit one 'filedrop'
-    // carrying all stored names in drop order. Shared by the element-level and
-    // document-level drop paths.
-    processFileDrop(target, files, uriList, text) {
+    // carrying all stored names in drop order. ``slot`` (when set) tells Python
+    // to create one new segment per file at that track slot instead of assigning
+    // onto existing segments. Shared by the element-level and document-level
+    // drop paths.
+    processFileDrop(target, files, uriList, text, slot = null) {
       const uploads = [];
       if (files && files.length > 0) {
         for (const file of Array.from(files)) {
@@ -894,7 +1079,7 @@ export default {
 
       Promise.all(uploads).then(names => {
         names = names.filter(Boolean);
-        if (names.length) this.emitFileDrop(target.track, target.id, names);
+        if (names.length) this.emitFileDrop(target.track, target.id, names, slot);
       }).catch(err => {
         console.error('file drop upload failed:', err);
       });
@@ -922,6 +1107,23 @@ export default {
       if (!this._isOsFileDrag(e)) return;       // media-tab / other drags: leave alone
       const pos = this._canvasPos(e);
       if (!pos) return;                          // cursor not over the timeline canvas
+      // Near a slot boundary -> insertion mode: dropping creates one new segment
+      // per file between the two existing segments.
+      const ins = this.fileInsertTargetAt(pos.x, pos.y);
+      if (ins) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+        const changed = this.clipDrop || this.appendDropTrack != null
+          || !this.fileInsert || this.fileInsert.track !== ins.track
+          || this.fileInsert.slot !== ins.slot;
+        this.clipDrop = null;
+        this.appendDropTrack = null;
+        this.fileInsert = ins;
+        if (changed) this.draw();
+        return;
+      }
+      if (this.fileInsert) { this.fileInsert = null; this.draw(); }
       const seg = this.findSegAt(pos.x, pos.y);
       if (!seg) {
         // Past the track's last block but still within its row: claim the drag
@@ -963,13 +1165,17 @@ export default {
       e.preventDefault();
       e.stopPropagation();
 
-      // Resolve the target: block under cursor, else append mode past the row's
-      // last segment, else the row's nearest segment.
-      let target = this.dropTargetAt(pos.x, pos.y, true);
+      // Resolve the target: a slot boundary near the cursor inserts new segments
+      // there; else the block under it, append mode past the row's last segment,
+      // or the row's nearest segment.
+      const ins = this.fileInsertTargetAt(pos.x, pos.y);
+      let target = ins ? { track: ins.track, id: null }
+                       : this.dropTargetAt(pos.x, pos.y, true);
       if (!target) target = this.clipDrop;
       this.clipDrop = null;
       this.fileDropCount = 1;
       this.appendDropTrack = null;
+      this.fileInsert = null;
       this.draw();
       if (!target) return;
 
@@ -977,7 +1183,7 @@ export default {
       const files = dt ? dt.files : null;
       const uriList = dt ? (dt.getData('text/uri-list') || '') : '';
       const text = dt ? (dt.getData('text/plain') || '') : '';
-      this.processFileDrop(target, files, uriList, text);
+      this.processFileDrop(target, files, uriList, text, ins ? ins.slot : null);
     },
 
     // Scrub seeks stream to Python (throttled while dragging) so the
@@ -1003,6 +1209,25 @@ export default {
       this.downX = x;
       this.downY = y;
       this.resizeMoved = false;
+
+      // Cmd/Option-click on a beat tick -> mark that beat as the onset (bar 1).
+      // Checked before scrubbing so the modifier click doesn't also seek.
+      if (y < SEG_TOP - 6 && (e.metaKey || e.altKey)
+          && this.beats && this.beats.beats && this.beats.beats.length > 0) {
+        const tol = ONSET_TOL_PX / PPS;
+        let bestIdx = -1, bestD = Infinity;
+        for (let i = 0; i < this.beats.beats.length; i++) {
+          if (this.beats.beats[i] > this.xToTime(x) + tol) break;  // sorted
+          const d = Math.abs(this.timeToX(this.beats.beats[i]) - x);
+          if (d < bestD) { bestD = d; bestIdx = i; }
+        }
+        if (bestIdx >= 0 && bestD <= ONSET_TOL_PX) {
+          this.onsetIdx = bestIdx;
+          this.$emit('beatonset', { index: bestIdx, t: this.beats.beats[bestIdx] });
+          this.draw();
+          return;
+        }
+      }
 
       // Ruler band (above the rows) -> scrub the playhead. Starts immediately
       // so a plain click seeks too; dragging streams 'seek' events.

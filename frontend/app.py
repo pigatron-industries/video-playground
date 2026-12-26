@@ -35,6 +35,7 @@ from backend.plan_ops import (
     assign_clip,
     duplicate_segment,
     fill_track,
+    insert_segments,
     move_segment,
     move_segment_across_tracks,
     remove_segment,
@@ -52,7 +53,7 @@ from backend.render import (
     render_composite,
 )
 from backend.beats import (analyze_beats, audio_items_from_plan, beat_snapped_duration,
-                           load_cached_beats)
+                           load_cached_beats, save_beat_onset)
 from backend.storage import (
     active_folder,
     load_plan,
@@ -417,6 +418,8 @@ def build_page() -> None:
             'badge_text': None,  # last mode badge text pushed (dedupe)
             'snap_beats': False,     # beat snapping for edge-resize (toolbar toggle)
             'beats': None,           # beats currently on the ruler ({bpm, beats} | None)
+            'energy': None,          # energy banding on the ruler strip ({sections} | None)
+            'structure': None,       # structural section boundaries ({boundaries} | None)
         }
 
         def is_open() -> bool:
@@ -574,9 +577,34 @@ def build_page() -> None:
         def push_beats(beats) -> None:
             """Push beat markers to the timeline ruler and remember them — the
             Snap to Beat toggle uses this for its hint, and Insert uses the beat
-            times to size new segments (4 beats when snapping is on)."""
+            times to size new segments (4 beats when snapping is on). The energy
+            banding and structural boundaries that ride along with the analysis
+            (``beats['energy']`` / ``beats['structure']``, if present) go to the
+            ruler's strip and the section-divider lines at the same time."""
             state['beats'] = beats if (beats and beats.get('beats')) else None
-            timeline.set_beats(beats)
+            timeline.set_beats(state['beats'])
+            energy = beats.get('energy') if beats else None
+            state['energy'] = energy if (energy and energy.get('sections')) else None
+            timeline.set_energy(state['energy'])
+            structure = beats.get('structure') if beats else None
+            state['structure'] = (structure
+                                  if (structure and structure.get('boundaries')) else None)
+            timeline.set_structure(state['structure'])
+
+        def _analysis_summary(result: dict, verb: str) -> str:
+            """One-line summary of an analysis result for the notify toast."""
+            parts = []
+            if result.get('beats'):
+                bpm = result.get('bpm')
+                parts.append(f'{len(result["beats"])} beats'
+                             + (f' at {bpm:.0f} BPM' if bpm else ''))
+            sections = (result.get('energy') or {}).get('sections') or []
+            if sections:
+                parts.append(f'{len(sections)} energy sections')
+            bounds = (result.get('structure') or {}).get('boundaries') or []
+            if bounds:
+                parts.append(f'{len(bounds)} section changes')
+            return f'Audio analysis {verb}: ' + ', '.join(parts) + '.'
 
         def set_snap_ui(on: bool) -> None:
             """Apply the Snap to Beat state to the timeline widget and toolbar
@@ -606,6 +634,23 @@ def build_page() -> None:
             if on and not state['beats']:
                 ui.notify('No beats yet — analyze the audio track first '
                           '(select an audio segment → Load tab).', type='info')
+
+        def on_beat_onset(e) -> None:
+            """Cmd/Option-click on a beat tick marks that detected beat as the
+            onset (bar 1). librosa's first detection isn't always the true
+            downbeat — picking it re-phases the ruler's every-4th-beat estimate.
+            The choice is written into the analysis cache so reopening the
+            project restores it; a fresh analysis resets to beat 0."""
+            beats = state.get('beats')
+            if not beats:
+                return
+            idx = int(e.args.get('index', 0))
+            beats['onset'] = idx
+            timeline.set_beats(beats)  # echo back so the prop stays in step
+            base = active_folder()
+            if base is not None and save_beat_onset(base, idx):
+                ui.notify(f'Onset set to beat {idx + 1} of {len(beats["beats"])}.',
+                          type='positive')
 
         # ------------------------------------------------------------------
         # State helpers
@@ -1015,17 +1060,26 @@ def build_page() -> None:
                       else "Reused as this segment's clip.", type='positive')
 
         async def on_file_drop(e) -> None:
-            """Files dropped from Finder onto a timeline block: the client already
+            """Files dropped from Finder onto the timeline: the client already
             uploaded them via /api/projects/files and stored them content-addressed
-            in clips/. The first file goes to the segment that was dropped on, each
-            following file to the next segment to its right on that track — when
-            there are more files than remaining segments, new ones are appended at
-            the track's end. A drop past the track's last segment (id is null)
-            appends one fresh segment per file instead. Appended segments span 4
-            beats ending on a beat when snap-to-beat is on and beats are loaded
-            (same rule as Insert/Fill). Kind rules match on_clip_drop (video →
-            audio segment extracts sound; audio can't stand in for picture); a
-            file whose target is skipped leaves that segment untouched."""
+            in clips/. Where they land depends on the drop point:
+
+            - **On a segment** — the first file goes to that segment, each
+              following file to the next segment to its right on that track;
+              files beyond the track's end get fresh segments appended there.
+            - **On a slot boundary between two segments** (``slot`` set) — every
+              file becomes a brand-new segment inserted at that point, pushing
+              the existing ones right.
+            - **Past the track's last segment** (id is null) — one fresh segment
+              per file appended at the end.
+
+            New segments span 4 beats ending on a beat when snap-to-beat is on
+            and beats are loaded (same rule as Insert/Fill); after an insertion
+            between existing segments, the track's boundaries from that point on
+            are re-locked to beats so the shifted ones stay on the music. Kind
+            rules match on_clip_drop (video → audio segment extracts sound;
+            audio can't stand in for picture); a file whose target is skipped
+            leaves that slot untouched."""
             if not is_open():
                 ui.notify('Open a project folder before adding clips.', type='warning')
                 return
@@ -1037,7 +1091,17 @@ def build_page() -> None:
                 ui.notify('No readable files in that drop.', type='warning')
                 return
             plan = load_plan()
-            if args.get('id'):
+            insert_at = args.get('slot')
+            slot: int | None = None
+            if insert_at is not None:
+                # Insertion mode — the drop landed on a boundary between two
+                # segments; every file becomes a new segment there.
+                t_idx = int(args.get('track', 0))
+                if not (0 <= t_idx < len(plan.tracks)):
+                    return
+                track = plan.tracks[t_idx]
+                insert_at = max(0, min(int(insert_at), len(track.segments)))
+            elif args.get('id'):
                 seg = find_segment(args['id'])
                 if seg is None:
                     return  # stale id — the segment went away mid-drag
@@ -1056,16 +1120,18 @@ def build_page() -> None:
                     return
                 track = plan.tracks[t_idx]
                 slot = len(track.segments)
-            # Beat-snapped length for appended segments (Insert/Fill rule): with
-            # the toggle on and beats loaded, each new segment spans 4 beats
-            # ending on the nearest detected beat from its start time.
+            # Beat-snapped length for new segments (Insert/Fill rule): with the
+            # toggle on and beats loaded, each spans 4 beats ending on the
+            # nearest detected beat from its start time.
             beats = (state['beats']['beats']
                      if (state['snap_beats'] and state.get('beats')) else None)
 
-            assigned = 0
-            first_target: Segment | None = None
+            # Validate every file first (still stored? kind matches?), extracting
+            # a video's sound when it lands on the audio track — skipped files
+            # never reach the timeline.
+            valid: list[tuple[str, Path]] = []
             skipped: list[str] = []
-            for i, name in enumerate(names):
+            for name in names:
                 clip_path = active_folder() / 'clips' / name
                 if not name or not clip_path.is_file():
                     skipped.append(f'{name}: no longer in the project')
@@ -1076,8 +1142,8 @@ def build_page() -> None:
                     skipped.append(f'{name}: type doesn’t match this track')
                     continue
                 # Kind rules: an audio clip can't stand in for picture, but a video
-                # dropped on an audio segment is fine — its sound gets extracted and
-                # stored as an audio clip instead. Done before picking the target so
+                # dropped on the audio track is fine — its sound gets extracted and
+                # stored as an audio clip instead. Done before picking targets so
                 # a video without a usable stream doesn't leave an empty segment.
                 if track.kind == 'audio' and clip_kind == 'video':
                     converted = await extract_audio_from(clip_path)
@@ -1085,44 +1151,77 @@ def build_page() -> None:
                         skipped.append(f'{name}: no audio stream')
                         continue
                     clip_path = Path(converted)
-                # Positional mapping: file i lands on the segment ``i`` slots to
-                # the right of the drop target; files beyond the track's end get
-                # fresh segments appended there (beat-snapped when snapping is on).
-                if slot + i < len(track.segments):
-                    target = track.segments[slot + i]
-                    # A queued/in-flight render would overwrite the assignment
-                    # when it lands.
-                    if target.status in ('queued', 'rendering'):
-                        skipped.append(f'{name}: {target.id} is still rendering')
-                        continue
-                else:
+                valid.append((name, clip_path))
+
+            assigned = 0
+            first_target: Segment | None = None
+            if insert_at is not None and valid:
+                # One new segment per file between the existing ones. Each starts
+                # where its predecessor ends; with beats loaded each spans 4 beats
+                # ending on a beat.
+                durations = []
+                start = sum(s.duration_seconds for s in track.segments[:insert_at])
+                for _ in valid:
                     duration = DEFAULT_DURATION
                     if beats:
-                        start = sum(s.duration_seconds for s in track.segments)
                         snapped = beat_snapped_duration(beats, start)
                         if snapped is not None:
                             duration = snapped
-                    target = add_segment(plan, t_idx, before_id=None,
-                                         duration=duration)
-                    if target is None:
-                        break
-                assign_clip(target, str(clip_path))
-                assigned += 1
-                if first_target is None:
-                    first_target = target
+                    durations.append(duration)
+                    start += duration
+                created = insert_segments(plan, t_idx, insert_at, durations)
+                for (_, clip_path), target in zip(valid, created):
+                    assign_clip(target, str(clip_path))
+                assigned = len(created)
+                first_target = created[0] if created else None
+                # The insertion pushed everything from ``insert_at`` right —
+                # re-lock those boundaries to beats so they stay on the music.
+                if assigned and beats:
+                    snap_track_to_beats(plan, t_idx, beats, start_idx=insert_at)
+            elif valid:
+                for i, (name, clip_path) in enumerate(valid):
+                    # Positional mapping: file i lands on the segment ``i`` slots
+                    # to the right of the drop target; files beyond the track's end
+                    # get fresh segments appended there.
+                    if slot + i < len(track.segments):
+                        target = track.segments[slot + i]
+                        # A queued/in-flight render would overwrite the assignment
+                        # when it lands.
+                        if target.status in ('queued', 'rendering'):
+                            skipped.append(f'{name}: {target.id} is still rendering')
+                            continue
+                    else:
+                        duration = DEFAULT_DURATION
+                        if beats:
+                            start = sum(s.duration_seconds for s in track.segments)
+                            snapped = beat_snapped_duration(beats, start)
+                            if snapped is not None:
+                                duration = snapped
+                        target = add_segment(plan, t_idx, before_id=None,
+                                             duration=duration)
+                        if target is None:
+                            break
+                    assign_clip(target, str(clip_path))
+                    assigned += 1
+                    if first_target is None:
+                        first_target = target
 
             if assigned == 0:
                 for reason in skipped:
                     ui.notify(reason, type='warning')
                 return
             save_plan(plan)
-            push_timeline(load_plan())  # new segments may have been appended
+            push_timeline(load_plan())  # new segments may have been inserted/appended
             select(t_idx, (first_target or track.segments[slot]).id)
+            if insert_at is not None:
+                where = 'inserted between the existing segments.'
+            elif not args.get('id'):
+                where = 'appended at the end of the track.'
+            else:
+                where = 'starting at the dropped segment.'
             ui.notify(
                 f'Assigned {assigned} {"clip" if assigned == 1 else "clips"} '
-                + ('appended at the end of the track.'
-                   if not args.get('id') else
-                   'starting at the dropped segment.'), type='positive')
+                + where, type='positive')
             for reason in skipped:
                 ui.notify(reason, type='warning')
 
@@ -1137,6 +1236,7 @@ def build_page() -> None:
         timeline.on('seek', on_seek)
         timeline.on('clipdrop', on_clip_drop)
         timeline.on('filedrop', on_file_drop)
+        timeline.on('beatonset', on_beat_onset)
         compositor.on('tick', on_tick)
 
         # ------------------------------------------------------------------
@@ -1301,7 +1401,8 @@ def build_page() -> None:
             push_timeline(plan)
 
         async def analyze_project_beats() -> None:
-            """Analyze the audio track's beats and push them to the timeline ruler.
+            """Analyze the audio track's beats and energy banding, and push them
+            to the timeline ruler.
 
             Runs librosa in a background thread; failures are logged and the user
             is notified. Results are cached until the audio bed changes."""
@@ -1323,12 +1424,11 @@ def build_page() -> None:
             cached = load_cached_beats(base, items)
             if cached is not None:
                 push_beats(cached)
-                ui.notify(f'Beats loaded from cache ({len(cached["beats"])} beats, '
-                          f'{cached["bpm"]:.0f} BPM).', type='positive')
+                ui.notify(_analysis_summary(cached, 'loaded from cache'), type='positive')
                 return
 
             # Run analysis off the event loop.
-            ui.notify('Analyzing beats…', type='info')
+            ui.notify('Analyzing audio…', type='info')
             try:
                 result = await run.io_bound(analyze_beats, items, base)
             except Exception as exc:  # noqa: BLE001
@@ -1337,13 +1437,12 @@ def build_page() -> None:
                 return
 
             if result is None:
-                ui.notify('No beats detected in the audio.', type='warning')
+                ui.notify('No beats or energy detected in the audio.', type='warning')
                 push_beats(None)
                 return
 
             push_beats(result)
-            ui.notify(f'Detected {len(result["beats"])} beats at {result["bpm"]:.0f} BPM.',
-                      type='positive')
+            ui.notify(_analysis_summary(result, 'done'), type='positive')
 
         async def expand_selected_clip() -> None:
             """Stretch the selected segment (video or audio) to its clip's full

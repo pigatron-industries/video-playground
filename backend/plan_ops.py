@@ -49,6 +49,29 @@ def add_segment(
     return seg
 
 
+def insert_segments(plan: RenderPlan, track_idx: int, slot: int,
+                    durations: list[float]) -> list[Segment]:
+    """Insert one new segment per entry in ``durations`` into ``track_idx``,
+    landing between the segments around ``slot`` — all before the segment
+    currently at that index (appended when ``slot`` is past the track's end),
+    in order, pushing the existing ones right. Each new segment seeds its start
+    frame from the segment before it, like :func:`add_segment`. Returns the
+    created segments; empty for an out-of-range track or no durations."""
+    if not (0 <= track_idx < len(plan.tracks)) or not durations:
+        return []
+    track = plan.tracks[track_idx]
+    slot = max(0, min(int(slot), len(track.segments)))
+    created: list[Segment] = []
+    for i, duration in enumerate(durations):
+        pos = slot + i
+        before_id = track.segments[pos].id if pos < len(track.segments) else None
+        seg = add_segment(plan, track_idx, before_id=before_id, duration=duration)
+        if seg is None:  # defensive — the track index was just validated
+            break
+        created.append(seg)
+    return created
+
+
 def fill_track(
     plan: RenderPlan, track_idx: int, target_end: float,
     beats: list[float] | None = None,

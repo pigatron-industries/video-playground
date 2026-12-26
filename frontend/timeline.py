@@ -14,8 +14,9 @@ def timeline_height(visible_tracks: int) -> int:
 
 class Timeline(Element, component='timeline.js'):
     def __init__(self, *, tracks=None, segment_status=None, segment_prompts=None,
-                 segment_thumbs=None, beats=None, on_select=None, on_resize=None,
-                 on_reorder=None, on_seek=None, on_clip_drop=None, on_file_drop=None):
+                 segment_thumbs=None, beats=None, energy=None, structure=None,
+                 on_select=None, on_resize=None, on_reorder=None, on_seek=None,
+                 on_clip_drop=None, on_file_drop=None, on_beat_onset=None):
         super().__init__()
         # One row per track: {segments: [{id, duration}], hidden, kind}. Hidden
         # rows (e.g. the right video track while mirroring) stay in the list so
@@ -26,6 +27,8 @@ class Timeline(Element, component='timeline.js'):
         self._props['segmentPrompts'] = segment_prompts or {}  # segId -> has prompt
         self._props['segmentThumbs'] = segment_thumbs or {}    # segId -> clip URL
         self._props['beats'] = beats                           # {bpm, beats: [t,...]} | None
+        self._props['energy'] = energy                         # {sections: [{start,end,level}]} | None
+        self._props['structure'] = structure                   # {boundaries: [t,...]} | None
         self._props['snapToBeat'] = False                      # snap resize edges to beats
         self._props['selected'] = None                         # {'track': int, 'id': str|None} | None
         self._props['cursor'] = None                           # playhead time (s) | None
@@ -40,7 +43,9 @@ class Timeline(Element, component='timeline.js'):
         if on_clip_drop:
             self.on('clipdrop', on_clip_drop)  # e.args = {'track': int, 'id': str, 'name': str}
         if on_file_drop:
-            self.on('filedrop', on_file_drop)  # e.args = {'track': int, 'id': str, 'names': [str]}
+            self.on('filedrop', on_file_drop)  # e.args = {'track': int, 'id': str|None, 'names': [str], 'slot': int|None}
+        if on_beat_onset:
+            self.on('beatonset', on_beat_onset)  # e.args = {'index': int, 't': float} — Cmd-clicked beat tick
 
     def load(self, tracks, statuses, prompts, thumbs=None):
         """Replace everything in one round trip."""
@@ -98,8 +103,23 @@ class Timeline(Element, component='timeline.js'):
 
     def set_beats(self, beats):
         """Push beat markers to the ruler. ``beats`` is ``{bpm, beats: [t,...]}``
-        or None to clear them."""
+        (with an optional ``onset`` index of the bar-1 beat) or None to clear
+        them."""
         self._props['beats'] = beats
+        self.update()
+
+    def set_energy(self, energy):
+        """Push the energy banding to the ruler's strip. ``energy`` is
+        ``{sections: [{start, end, level}]}`` (level in low/mid/high) or None to
+        clear it."""
+        self._props['energy'] = energy
+        self.update()
+
+    def set_structure(self, structure):
+        """Push structural section boundaries. ``structure`` is
+        ``{boundaries: [t,...]}`` (times in seconds where the music changes) or
+        None to clear them."""
+        self._props['structure'] = structure
         self.update()
 
     def set_snap_to_beat(self, enabled: bool):

@@ -99,8 +99,94 @@ Librosa pulls in: scipy, soundfile, numba, scikit-learn, pooch, and others (~150
 - The client uploads the first dropped file via `POST /api/projects/files`, which stores it content-addressed in `clips/` and returns the filename.
 - The widget then emits a `'filedrop'` event; Python applies the same kind rules as Media-tab drops (video → audio segment extracts sound, audio can't stand in for picture), assigns the clip, selects the segment, and notifies.
 - Visual feedback: the target block gets the same dashed highlight during the drag as Media-tab clips do.
+- **Drop between segments**: hovering an OS file drag near a slot boundary (within ~12px) switches to insertion mode — a dashed cyan line marks the point, and dropping creates one new segment per file *between* the two existing segments (`insert_segments()` in `backend/plan_ops.py`), pushing them right. With Snap to Beat on, each new segment spans 4 beats ending on a beat (Insert/Fill rule) and the track's boundaries from the insertion point onward are re-locked so the shifted ones stay on the music.
+
+## Phase 4: Energy banding (done)
+- **Energy sections**: the same analysis pass that finds beats also bands the
+  track's loudness into low/mid/high sections (`_energy_sections()` in
+  `backend/beats.py`). RMS is computed per frame and smoothed over a ~3 s window
+  (reflect-padded, so the track's edges don't ramp toward silence and invent fake
+  quiet intro/outro sections); frames are split at the 33rd/66th percentiles of
+  the smoothed curve — thresholds relative to the track itself, so a quiet song
+  still gets a meaningful "high" — and contiguous runs become sections. Runs
+  shorter than 1 s are absorbed into their longer neighbour (`_merge_short_runs`)
+  so a brief blip can't flicker a section of its own. Tracks whose loudness
+  barely varies (< ~10% spread between the band thresholds) get no sections at
+  all — there's nothing worth highlighting.
+- **Result shape**: `analyze_beats` now returns `{bpm, beats, energy}`, where
+  `energy` is `{'sections': [{'start', 'end', 'level'}]}` (level in
+  low/mid/high) or None. A track with no steady beat but real dynamics still
+  produces a result (`bpm: None`, empty `beats`) so the energy strip works for
+  ambient/pad material too; only fully silent/featureless audio returns None.
+- **Cache**: rides along in `renders/beats.json` under the same content key —
+  `_CACHE_VERSION` bumped to 3, so existing caches re-analyze once automatically.
+- **Frontend** (`timeline.js` + `.py`): new `energy` prop and `set_energy()`;
+  the widget draws a thin (8 px) strip between the ruler and the first track row,
+  colouring each section with a warm intensity ramp (dim slate → orange → red),
+  thin dividers at boundaries, and an "Energy" label in the gutter.
+- **UI** (`app.py`): `push_beats()` pushes beats and energy together (the analysis
+  result carries both); the Analyze Beats toast now summarises both ("Detected N
+  beats at X BPM, M energy sections"). Cached results load on project open as
+  before.
+
+## Phase 5: Structural change points (done)
+- **Section boundaries**: `_structural_boundaries()` in `backend/beats.py` finds
+  where the *music* changes (verse→chorus, drop, breakdown…), independent of the
+  loudness banding. It builds a per-frame feature vector from MFCCs (minus c0),
+  chroma and spectral shape (centroid/rolloff/bandwidth), z-normalises each
+  dimension across the track, trims ~0.2 s off each end (librosa's zero-padded
+  edge frames would otherwise dominate the normalised space), smooths over ~1 s,
+  then computes a novelty curve: at every frame, the distance between the mean
+  feature vector of the `window_s` (2 s) before it and the one after (cumsum
+  window means, so it's O(n)).
+- **Guards against spurious detections** — this is a heuristic, not ground truth:
+  - candidates must sit ≥ `min_gap_s` (8 s) apart, strongest first;
+  - the track's features must actually move: if the strongest interior novelty
+    is less than ~3× the average, there's no structure (loops/pads get nothing);
+  - a boundary only survives at ≥ 30% of the track's own peak novelty, and at
+    most `duration // 10` boundaries are kept;
+  - candidates must clear the track edges by `window_s + smooth_s` — comparison
+    windows overlapping the feature matrix's unreliable head/tail read as fake
+    changes;
+  - adjacent sections with nearly identical mean features (cosine > 0.97) are
+    merged back together (`_drop_similar_boundaries`), so repeated material
+    doesn't split into fake new sections.
+- **Result shape**: `analyze_beats` now returns `{bpm, beats, energy, structure}`;
+  `structure` is `{'boundaries': [t, ...]}` or None. `_CACHE_VERSION` bumped to
+  4 (existing caches re-analyze once). Segmentation failures are best-effort —
+  they never cost the beats or energy curve.
+- **Frontend** (`timeline.js` + `.py`): new `structure` prop and
+  `set_structure()`; each boundary is drawn as a thin dashed vertical line from
+  the ruler down across all track rows, so sections read as dividers between
+  segments. The Analyze Beats toast adds "N section changes".
+- **Accuracy expectations**: on real music expect major changes (drops,
+  verse/chorus switches) to be caught and minor ones missed or occasionally
+  invented; the constants (`smooth_s`, `window_s`, `min_gap_s`, thresholds) are
+  parameters of `_structural_boundaries` if tuning is needed.
+
+## Phase 6: Manual onset beat (done)
+- **Problem**: librosa's first detected beat isn't always the true downbeat —
+  a pickup note or a weak intro can make it lock onto a later beat, and since
+  the ruler's downbeat estimate counts every 4th beat from `beats[0]`, the whole
+  track reads as off-phase.
+- **Interaction**: Cmd-click (or Option-click) any beat tick on the ruler to mark
+  it as the onset — the beat that starts bar 1. The click must land within ~8 px
+  of a tick (`ONSET_TOL_PX`); a plain click still scrubs the playhead, and the
+  modifier check happens before scrubbing so it never seeks too.
+- **Effect**: the downbeat estimate re-phases from the chosen beat (strong ticks
+  every 4th beat counting from it, beats before it keep its phase), and the onset
+  itself is drawn as a bright cyan tick with a small triangle above the ruler.
+  Beat snapping / Insert / Fill are unaffected — they lock to nearest beats, not
+  to the phase.
+- **Persistence**: `save_beat_onset()` in `backend/beats.py` writes the chosen
+  index into the cached analysis (`renders/beats.json` → `result['onset']`), so
+  reopening the project restores it. A fresh analysis writes no onset (back to
+  beat 0); the widget adopts whatever index the pushed beats carry.
+- **Wiring**: the widget emits `'beatonset' {index, t}`; `app.py` stores it on
+  the in-memory beats state, echoes it back to the ruler, and persists it via
+  the cache helper (with a confirmation toast).
 
 ## Testing
-- Unit tests for cache logic, key generation, plan extraction, and head/tail extension (`tests/test_beats.py`).
-- Integration test with real audio fixture (120 BPM percussive pattern) verifies end-to-end analysis.
-- All 141 existing tests continue to pass.
+- Unit tests for cache logic, key generation, plan extraction, head/tail extension, energy banding, structural segmentation, and onset persistence (`tests/test_beats.py`).
+- Integration test with real audio fixture (120 BPM percussive pattern) verifies end-to-end analysis; a second integration test generates a quiet→loud→quiet bed with ffmpeg and checks the low/high/low sectioning.
+- All existing tests continue to pass.
