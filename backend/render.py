@@ -177,7 +177,10 @@ def render_final_piece(src: str, width: int, height: int, out_path: Path) -> Pat
     vf = (f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
           f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p")
     args = ["ffmpeg", "-y", "-i", str(src), "-vf", vf,
-            "-c:v", "libx264", "-crf", FINAL_CRF, "-preset", PRESET, "-an"]
+            "-c:v", "libx264", "-crf", FINAL_CRF, "-preset", PRESET,
+            # moov atom up front so browsers can start playback/seeking without
+            # fetching the file tail first.
+            "-movflags", "+faststart", "-an"]
     _run_ffmpeg_to(args, out_path)
     if not _output_is_decodable(out_path):
         # Drop it rather than cache a corrupt piece: the final splice would
@@ -322,6 +325,7 @@ def _mux_audio_bed(video_path: Path, audio_items: list[tuple[str, float]]) -> No
         subprocess.run(
             ["ffmpeg", "-y", "-i", str(video_path), "-i", str(bed_path),
              "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac",
+             "-movflags", "+faststart",
              "-shortest", str(tmp)],
             check=True, capture_output=True,
         )
@@ -650,7 +654,8 @@ def render_segment_piece(seg: Segment, width: int, height: int, out_path: Path) 
         args += ["-f", "lavfi", "-i",
                  f"color=c=black:s={width}x{height}:r={DEFAULT_FPS:g}:d={dur:.3f}",
                  "-vf", f"fps={DEFAULT_FPS:g},setsar=1,format=yuv420p"]
-    args += ["-c:v", "libx264", "-crf", STRIP_CRF, "-preset", PRESET, "-an"]
+    args += ["-c:v", "libx264", "-crf", STRIP_CRF, "-preset", PRESET,
+             "-movflags", "+faststart", "-an"]
     _run_ffmpeg_to(args, out_path)
     if not _output_is_decodable(out_path):
         # Drop it rather than cache a corrupt piece: the strip concat would
@@ -672,7 +677,10 @@ def _copy_concat(sources: list[Path], out_path: Path) -> None:
         f".{out_path.stem}.{os.getpid()}-{uuid.uuid4().hex[:8]}.part.mp4")
     try:
         subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0",
-                        "-i", str(list_path), "-c", "copy", str(tmp)],
+                        "-i", str(list_path), "-c", "copy",
+                        # Stream-copy remux: still moves moov to the front so
+                        # the browser can stream composite.mp4 / final.mp4.
+                        "-movflags", "+faststart", str(tmp)],
                        check=True, capture_output=True)
         os.replace(tmp, out_path)
     finally:
@@ -790,7 +798,7 @@ def render_composite_chunk(plan: RenderPlan, layout: list[dict],
              "-c:v", "libx264", "-crf", COMPOSITE_CRF, "-preset", PRESET,
              # Keyframe about every second: spliced chunks stay independently
              # seekable and the concat demuxer's copy path stays happy.
-             "-g", f"{DEFAULT_FPS:g}", "-an"]
+             "-g", f"{DEFAULT_FPS:g}", "-movflags", "+faststart", "-an"]
     _run_ffmpeg_to(args, out_path)
     if not _output_is_decodable(out_path):
         out_path.unlink(missing_ok=True)

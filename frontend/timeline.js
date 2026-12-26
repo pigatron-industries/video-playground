@@ -47,6 +47,12 @@ const SEEK_EMIT_MS = 80;  // throttle for 'seek' events streamed while scrubbing
 const THUMB_MIN_W = 40;   // blocks narrower than this skip the clip thumbnail
 const THUMB_W = 32;       // width of the first-frame chip inside a block
 const THUMB_PAD = 4;      // inset between the chip and the block's edges
+// Concurrent thumbnail video loads. Loading every clip at once meant dozens of
+// <video> elements each buffering whole ~10MB files: decoder slots ran out, the
+// browser stalled its media pipeline, and thumbnails — plus the preview window's
+// own clips — trickled in behind the flood. A small queue keeps everything
+// moving; metadata-only preload makes each fetch tiny either way.
+const THUMB_MAX_ACTIVE = 4;
 
 // Row labels by track position (index 0 = main, 1 = left/side, 2 = right/side).
 const TRACK_LABELS = ['Main', 'Left', 'Right'];
@@ -878,6 +884,7 @@ export default {
 
     syncThumbs() {
       if (!this._thumbCache) this._thumbCache = {};
+      if (!this._thumbQueue) this._thumbQueue = [];
       const wanted = new Set(Object.values(this.segmentThumbs || {}));
       // Release videos whose clip is no longer referenced (deleted segment,
       // replaced clip), then start loading anything not cached yet.
@@ -889,24 +896,57 @@ export default {
 
     ensureThumb(url) {
       if (this._thumbCache[url]) return;
+      const entry = { ready: false };
+      this._thumbCache[url] = entry;
+      // Queue instead of starting immediately. Firing every clip's <video> at
+      // once meant dozens of simultaneous ~10MB downloads and H.264 decoders:
+      // the browser ran out of decoder slots, stalled its media pipeline, and
+      // thumbnails — plus the preview window's own clips — trickled in behind
+      // the flood. A small queue keeps everything moving.
+      this._thumbQueue.push({ url, entry });
+      this.pumpThumbs();
+    },
+
+    pumpThumbs() {
+      if (this._thumbActive === undefined) this._thumbActive = 0;
+      while (this._thumbActive < THUMB_MAX_ACTIVE && this._thumbQueue.length) {
+        const job = this._thumbQueue.shift();
+        // The clip may have been disposed while it sat in the queue — skip it.
+        if (this._thumbCache[job.url] !== job.entry) continue;
+        this.startThumb(job);
+      }
+    },
+
+    startThumb({ url, entry }) {
+      this._thumbActive++;
       const v = document.createElement('video');
       v.muted = true;
       v.playsInline = true;
       v.preload = 'auto';  // local server — cheap, and guarantees a decodable frame
-      const entry = { video: v, ready: false };
-      this._thumbCache[url] = entry;
+      entry.video = v;
+      // Free the slot once this clip's frame is decoded (or it fails) so the
+      // next queued clip can start. Guarded: a late 'error' must not release
+      // the same slot twice.
+      let released = false;
+      const releaseSlot = () => {
+        if (released) return;
+        released = true;
+        this._thumbActive--;
+        this.pumpThumbs();
+      };
       v.addEventListener('loadeddata', () => {
         // Seek just past zero so browsers that only paint frames after a seek
         // (Firefox/Safari) decode one for the canvas. A zero/unknown duration
         // leaves nothing to seek to — use whatever frame is already decoded.
         const d = v.duration;
         const t = Number.isFinite(d) && d > 0 ? Math.min(0.1, d * 0.25) : 0;
-        if (t <= 0) { this.markThumbReady(entry); return; }
-        try { v.currentTime = t; } catch (_) { this.markThumbReady(entry); }
+        if (t <= 0) { this.markThumbReady(entry); releaseSlot(); return; }
+        try { v.currentTime = t; } catch (_) { this.markThumbReady(entry); releaseSlot(); }
       });
-      v.addEventListener('seeked', () => this.markThumbReady(entry));
+      // 'seeked' means the frame is decoded — markThumbReady releases the slot.
+      v.addEventListener('seeked', () => { this.markThumbReady(entry); releaseSlot(); });
       // A clip that fails to load simply keeps its status-colored block.
-      v.addEventListener('error', () => {});
+      v.addEventListener('error', releaseSlot);
       this.thumbHost().appendChild(v);
       v.src = url;
     },
@@ -921,16 +961,35 @@ export default {
       // and blits in microseconds; downscaled to roughly chip size so memory
       // stays small. Until it lands, draws fall back to the video element.
       const v = entry.video;
-      if (v.videoWidth && typeof createImageBitmap === 'function') {
+      if (v && v.videoWidth && typeof createImageBitmap === 'function') {
         try {
           const w = Math.min(v.videoWidth, 512);
           const h = Math.max(1, Math.round(w * v.videoHeight / v.videoWidth));
           createImageBitmap(v, { resizeWidth: w, resizeHeight: h, resizeQuality: 'low' })
-            .then((bmp) => { entry.bitmap = bmp; this.invalidate(); })
+            .then((bmp) => {
+              entry.bitmap = bmp;
+              // The frame is captured — drop the <video> so it stops buffering
+              // the rest of the file and frees its decoder slot. (If the bitmap
+              // can't be made, the video element stays as the draw fallback.)
+              this.releaseThumbVideo(entry);
+              this.invalidate();
+            })
             .catch(() => { /* keep blitting from the video element */ });
         } catch (_) { /* older browsers — video-element fallback */ }
       }
       this.invalidate();  // repaint so the freshly decoded frame shows up
+    },
+
+    // Detach a thumbnail's <video> once its frame lives in entry.bitmap: aborts
+    // any remaining fetch and frees the decoder. Best-effort throughout.
+    releaseThumbVideo(entry) {
+      const v = entry.video;
+      if (!v) return;
+      try { v.pause(); } catch (_) { /* never played */ }
+      v.removeAttribute('src');
+      try { v.load(); } catch (_) { /* reset is best-effort */ }  // abort fetch, free buffer
+      if (v.parentNode) v.parentNode.removeChild(v);
+      entry.video = null;
     },
 
     disposeThumb(url) {
@@ -939,16 +998,14 @@ export default {
       if (entry.bitmap && entry.bitmap.close) {
         try { entry.bitmap.close(); } catch (_) { /* best-effort */ }
       }
-      const v = entry.video;
-      try { v.pause(); } catch (_) { /* never played */ }
-      v.removeAttribute('src');
-      try { v.load(); } catch (_) { /* reset is best-effort */ }  // abort fetch, free buffer
-      if (v.parentNode) v.parentNode.removeChild(v);
+      this.releaseThumbVideo(entry);  // no-op if already released
       delete this._thumbCache[url];
     },
 
     disposeThumbs() {
       for (const url of Object.keys(this._thumbCache || {})) this.disposeThumb(url);
+      if (this._thumbQueue) this._thumbQueue.length = 0;
+      this._thumbActive = 0;
       if (this._thumbHost && this._thumbHost.parentNode) {
         this._thumbHost.parentNode.removeChild(this._thumbHost);
       }
