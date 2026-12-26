@@ -248,15 +248,14 @@ def _inputs_of(cmd: list[str]) -> list[str]:
     return [cmd[i + 1] for i, a in enumerate(cmd) if a == '-i']
 
 
-def test_render_composite_strips_and_assembly(tmp_path: Path, monkeypatch) -> None:
+def test_render_composite_pieces_strips_chunks_and_splice(tmp_path: Path, monkeypatch) -> None:
     calls: list[list[str]] = []
     _install_fake_ffmpeg(monkeypatch, calls)
 
     main_segs = [_seg(clip='m1'), _seg(seconds=3.0, clip='m2')]   # 5s total
     left_segs = [_seg(clip='l1')]                                  # 2s
     plan = _plan(main_segs, left_segs)
-    # Strips carry fixed per-track-index names: main is track 0, left is track 1.
-    # Real strip lengths: main 5s, left 2s (the shorter one gets frozen).
+    # Real strip lengths: main 5s, left 2s (the shorter one freezes in later windows).
     monkeypatch.setattr(render_mod, 'probe_duration',
                         lambda p: {'track-0.mp4': 5.0, 'track-1.mp4': 2.0}.get(Path(p).name))
 
@@ -265,26 +264,52 @@ def test_render_composite_strips_and_assembly(tmp_path: Path, monkeypatch) -> No
     assert out == tmp_path / 'renders' / 'composite.mp4'
     assert out.exists()
 
-    # One strip per track + one assembly pass.
-    assert len(calls) == 3
+    # Call order: slot order is Left then Main — piece(l1), strip splice(track-1),
+    # pieces(m1, m2), strip splice(track-0), two window chunks ((0,2) and (2,5)),
+    # final chunk splice.
+    assert len(calls) == 8
+
     tracks_dir = tmp_path / 'renders' / 'tracks'
     assert {p.name for p in tracks_dir.glob('track-*.mp4')} == {'track-0.mp4', 'track-1.mp4'}
+    # One cached piece per segment, content-addressed under tracks/pieces/.
+    pieces = sorted(p.name for p in (tracks_dir / 'pieces').glob('*.mp4'))
+    assert len(pieces) == 3
 
-    assembly = calls[-1]
-    # Inputs are the strips in screen order: Left first, then Main.
-    assert _inputs_of(assembly) == [str(tracks_dir / 'track-1.mp4'), str(tracks_dir / 'track-0.mp4')]
+    # The strip splices are stream-copy concats of the track's pieces.
+    strip_calls = [c for c in calls if '-f' in c and 'concat' in c and 'track-' in str(c)]
+    assert len(strip_calls) == 2
+    assert all('-c' in c and 'copy' in c for c in strip_calls)
 
-    chains = _filter_chains(assembly[assembly.index('-filter_complex') + 1])
+    # Window chunks: inputs are the strips in screen order (Left first, then Main).
+    chunk_calls = calls[-3:-1]
+    assert len(chunk_calls) == 2
+    assert _inputs_of(chunk_calls[0]) == [str(tracks_dir / 'track-1.mp4'),
+                                          str(tracks_dir / 'track-0.mp4')]
+
+    # First window (0,2): both strips cover it — no freeze padding needed.
+    chains = _filter_chains(chunk_calls[0][chunk_calls[0].index('-filter_complex') + 1])
+    assert 'trim=start=0.000:end=2.000' in chains['0:v']
+    assert 'tpad' not in chains['0:v'] and 'tpad' not in chains['1:v']
     # Full-height cells — halves of the project frame for two tracks. The strips
     # probe as 768x448, so fitting them to the 384x448 cell scales to full
     # height (768 wide) and centre-crops the overflow.
     assert 'scale=768:448,crop=384:448' in chains['0:v']
-    assert 'scale=768:448,crop=384:448' in chains['1:v']
-    # The shorter (left) track is frozen onto its last frame via tpad; the
-    # longest one needs no padding.
+    assert 'hstack=inputs=2[out]' in chunk_calls[0][chunk_calls[0].index('-filter_complex') + 1]
+
+    # Second window (2,5): the left track ended at 2s — frozen onto its last
+    # frame across the rest of the window via tpad before trimming.
+    chains = _filter_chains(chunk_calls[1][chunk_calls[1].index('-filter_complex') + 1])
     assert 'tpad=stop_mode=clone:stop_duration=3.000' in chains['0:v']
+    assert 'trim=start=2.000:end=5.000' in chains['0:v']
     assert 'tpad' not in chains['1:v']
-    assert 'hstack=inputs=2[out]' in assembly[assembly.index('-filter_complex') + 1]
+
+    # The final splice is a stream-copy concat of the cached chunks.
+    final = calls[-1]
+    assert '-c' in final and 'copy' in final
+    chunk_files = sorted((tmp_path / 'renders' / 'composite').glob('*.mp4'))
+    assert len(chunk_files) == 2
+    # The composite sidecar records the whole-plan key (frontend contract).
+    assert (tmp_path / 'renders' / 'composite.key').read_text() == render_mod.composite_key(plan)
 
 
 def test_render_composite_mirror_flips_left_strip(tmp_path: Path, monkeypatch) -> None:
@@ -294,56 +319,56 @@ def test_render_composite_mirror_flips_left_strip(tmp_path: Path, monkeypatch) -
     plan.tracks[1].mirror_right = True
 
     render_mod.render_composite(plan, base_dir=tmp_path)
-    assembly = calls[-1]
-    # Three slots: Left, Main, Mirror — the mirror reuses the left strip.
-    inputs = _inputs_of(assembly)
+    # Three slots: Left, Main, Mirror — the mirror reuses the left strip. One
+    # window (both tracks are 2s), so one chunk call carries the hstack.
+    chunk = calls[-2]
+    inputs = _inputs_of(chunk)
     assert len(inputs) == 3 and inputs[0] == inputs[2]
 
-    fc = assembly[assembly.index('-filter_complex') + 1]
+    fc = chunk[chunk.index('-filter_complex') + 1]
     chains = _filter_chains(fc)
     assert 'hflip' in chains['2:v']
     assert 'hflip' not in chains['0:v'] and 'hflip' not in chains['1:v']
     assert 'hstack=inputs=3[out]' in fc
 
 
-def test_render_composite_bakes_segment_mirror_into_strip(tmp_path: Path, monkeypatch) -> None:
+def test_render_composite_bakes_segment_mirror_into_piece(tmp_path: Path, monkeypatch) -> None:
     calls: list[list[str]] = []
     _install_fake_ffmpeg(monkeypatch, calls)
     plan = _plan([_seg(clip='m')], [_seg(clip='l1', mirror=True), _seg(clip='l2')])
 
     render_mod.render_composite(plan, base_dir=tmp_path)
-    # The left track's strip renders first (it's the first slot); only its
-    # mirrored segment's chain carries hflip.
-    strip = calls[0]
-    chains = _filter_chains(strip[strip.index('-filter_complex') + 1])
-    assert 'hflip' in chains['0:v']
-    assert 'hflip' not in chains['1:v']
+    # The left track's pieces render first (it's the first slot); only its
+    # mirrored segment's piece carries hflip in its filter chain.
+    piece_calls = [c for c in calls if '-vf' in c]
+
+    def vf_of(clip: str) -> str:
+        call = next(c for c in piece_calls if _inputs_of(c)[0].endswith(f'{clip}.mp4'))
+        return call[call.index('-vf') + 1]
+
+    assert 'hflip' in vf_of('l1')
+    assert 'hflip' not in vf_of('l2')
 
 
-def test_clipless_segment_becomes_a_black_source_in_the_strip(tmp_path: Path, monkeypatch) -> None:
+def test_clipless_segment_becomes_a_black_piece(tmp_path: Path, monkeypatch) -> None:
     calls: list[list[str]] = []
     _install_fake_ffmpeg(monkeypatch, calls)
     plan = _plan([_seg(clip='a'), _seg(seconds=1.5, status='empty', clip=None),
                   _seg(clip='b')])
 
     render_mod.render_composite(plan, base_dir=tmp_path)
-    strip = calls[0]
-    inputs = _inputs_of(strip)
-    # Inputs stay in segment order: the middle (clip-less) slot is a lavfi color
-    # source of that duration at the strip's own size and frame rate.
-    assert len(inputs) == 3
-    assert inputs[0].endswith('a.mp4')
-    assert 'color=c=black' in inputs[1] and 'd=1.500' in inputs[1]
-    assert 's=768x448' in inputs[1] and 'r=24' in inputs[1]
-    assert inputs[2].endswith('b.mp4')
+    piece_calls = [c for c in calls if '-vf' in c]
+    # Inputs stay per-segment: the middle (clip-less) segment's piece is a lavfi
+    # color source of that duration at the track's own size and frame rate.
+    black = next(c for c in piece_calls
+                 if any('color=c=black' in a for a in _inputs_of(c)))
+    inputs = _inputs_of(black)
+    assert 'color=c=black' in inputs[0] and 'd=1.500' in inputs[0]
+    assert 's=768x448' in inputs[0] and 'r=24' in inputs[0]
 
-    fc = strip[strip.index('-filter_complex') + 1]
-    # Every segment keeps its own filter chain and concat slot — the black gap
-    # doesn't freeze-frame the previous clip over it.
-    chains = _filter_chains(fc)
-    # (The parser also picks up the concat part's [v0] label — ignore it.)
-    assert {'0:v', '1:v', '2:v'} <= set(chains)
-    assert 'concat=n=3:v=1:a=0[out]' in fc
+    # The strip splice keeps the timeline's shape: three pieces concatenated.
+    strip = next(c for c in calls if '-f' in c and 'concat' in c)
+    assert '-c' in strip and 'copy' in strip
 
 
 def test_strip_fits_mixed_aspect_clips_to_full_height(tmp_path: Path, monkeypatch) -> None:
@@ -355,58 +380,86 @@ def test_strip_fits_mixed_aspect_clips_to_full_height(tmp_path: Path, monkeypatc
     plan = _plan([_seg(clip='wide'), _seg(clip='tall')])
 
     render_mod.render_composite(plan, base_dir=tmp_path)
-    strip = calls[0]
-    chains = _filter_chains(strip[strip.index('-filter_complex') + 1])
-    # The strip box is the largest clip size seen (1920x1920); both segments
+    piece_calls = [c for c in calls if '-vf' in c]
+    # The track box is the largest clip size seen (1920x1920); both segments
     # span its full height — the wide one centre-cropped, the tall one padded.
-    assert 'scale=3412:1920,crop=1920:1920' in chains['0:v']
-    assert 'scale=1080:1920,pad=1920:1920:(ow-iw)/2:0' in chains['1:v']
+    vfs = [c[c.index('-vf') + 1] for c in piece_calls]
+    assert any('scale=3412:1920,crop=1920:1920' in vf for vf in vfs)
+    assert any('scale=1080:1920,pad=1920:1920:(ow-iw)/2:0' in vf for vf in vfs)
 
 
 def test_render_composite_mirror_right_keeps_slot_flip(tmp_path: Path, monkeypatch) -> None:
-    # A mirrored segment inside a mirror-right project: the strip bakes one flip
-    # and assembly adds the slot's — two flips cancel on the right while the
-    # left shows it flipped, so the right side stays a mirror image of the left.
+    # A mirrored segment inside a mirror-right project: the piece bakes one flip
+    # and chunk rendering adds the slot's — two flips cancel on the right while
+    # the left shows it flipped, so the right side stays a mirror image of the left.
     calls: list[list[str]] = []
     _install_fake_ffmpeg(monkeypatch, calls)
     plan = _plan([_seg(clip='m')], [_seg(clip='l', mirror=True)])
     plan.tracks[1].mirror_right = True
 
     render_mod.render_composite(plan, base_dir=tmp_path)
-    strip = calls[0]  # left track's strip (first slot)
-    assert 'hflip' in strip[strip.index('-filter_complex') + 1]
-    assembly = calls[-1]
-    chains = _filter_chains(assembly[assembly.index('-filter_complex') + 1])
-    assert 'hflip' in chains['2:v']  # the mirror slot still flips at assembly
+    piece_calls = [c for c in calls if '-vf' in c]
+    l_piece = next(c for c in piece_calls if _inputs_of(c)[0].endswith('l.mp4'))
+    assert 'hflip' in l_piece[l_piece.index('-vf') + 1]
+    chunk = calls[-2]
+    chains = _filter_chains(chunk[chunk.index('-filter_complex') + 1])
+    assert 'hflip' in chains['2:v']  # the mirror slot still flips at chunk time
 
 
-def test_render_composite_caches_strips_and_composite(tmp_path: Path, monkeypatch) -> None:
+def test_render_composite_caches_pieces_strips_and_chunks(tmp_path: Path, monkeypatch) -> None:
     calls: list[list[str]] = []
     _install_fake_ffmpeg(monkeypatch, calls)
     plan = _plan([_seg(clip='m1'), _seg(seconds=3.0, clip='m2')], [_seg(clip='l1')])
 
     render_mod.render_composite(plan, base_dir=tmp_path)
-    assert len(calls) == 3  # two strips + assembly
+    assert len(calls) == 8  # three pieces + two strip splices + two chunks + final splice
 
     # Unchanged plan: the composite's sidecar key matches — nothing runs.
     render_mod.render_composite(plan, base_dir=tmp_path)
-    assert len(calls) == 3
+    assert len(calls) == 8
 
-    # One resized segment on the main track: only that track's strip re-renders.
+    # One resized segment on the main track: only its piece re-renders, the main
+    # strip is re-spliced, and only the windows whose content moved are new —
+    # window (0,2) still holds just m1 + l1, so it's reused; (2,5) became (2,6).
     plan.tracks[0].segments[1].duration_frames += int(DEFAULT_FPS)
     render_mod.render_composite(plan, base_dir=tmp_path)
-    assert len(calls) == 5  # one new strip + assembly; the left strip is reused
+    assert len(calls) == 12  # +1 piece, +1 strip splice, +1 chunk, +1 final splice
 
     tracks_dir = tmp_path / 'renders' / 'tracks'
-    # Fixed names: the re-rendered main strip overwrote track-0.mp4 in place.
+    # Fixed names: the re-spliced main strip overwrote track-0.mp4 in place.
     assert {p.name for p in tracks_dir.glob('track-*.mp4')} == {'track-0.mp4', 'track-1.mp4'}
+    # The stale piece and chunk were garbage-collected; only current content remains.
+    pieces = sorted(p.name for p in (tracks_dir / 'pieces').glob('*.mp4'))
+    assert len(pieces) == 3  # m1, resized m2, l1 — the old m2 piece is gone
+    chunks = sorted((tmp_path / 'renders' / 'composite').glob('*.mp4'))
+    assert len(chunks) == 2  # (0,2) reused + new (2,6); the old (2,5) chunk is gone
     # The composite sidecar now records the edited plan's key.
     assert (tmp_path / 'renders' / 'composite.key').read_text() == render_mod.composite_key(plan)
 
 
+def test_untouched_windows_reuse_cached_chunks(tmp_path: Path, monkeypatch) -> None:
+    # Swapping a clip in the middle of one track re-encodes only that segment's
+    # piece and its own window — every other chunk is reused byte-for-byte.
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls)
+    plan = _plan([_seg(clip='a'), _seg(seconds=2.0, clip='b'), _seg(clip='c')])
+
+    render_mod.render_composite(plan, base_dir=tmp_path)
+    assert len(calls) == 8  # three pieces + strip splice + three chunks + final splice
+
+    plan.tracks[0].segments[1].output_path = _clip('b2')
+    render_mod.render_composite(plan, base_dir=tmp_path)
+    # One new piece (b2), one re-spliced strip, one stale chunk ((2,4)), one
+    # final splice — the chunks around it are untouched.
+    assert len(calls) == 12
+
+    chunks = sorted((tmp_path / 'renders' / 'composite').glob('*.mp4'))
+    assert len(chunks) == 3  # stale chunk GC'd, three current windows remain
+
+
 def test_rerender_overwrites_in_place_without_orphans(tmp_path: Path, monkeypatch) -> None:
-    # Fixed filenames + sidecar keys: an edit re-renders into the same files
-    # instead of leaving a new composite-<key>.mp4 (and strip) behind each time.
+    # Fixed filenames + sidecar keys + content-addressed pieces/chunks with a GC
+    # sweep: an edit re-renders into the same files instead of piling up orphans.
     calls: list[list[str]] = []
     _install_fake_ffmpeg(monkeypatch, calls)
     plan = _plan([_seg(clip='m')], [_seg(clip='l')])
@@ -417,13 +470,21 @@ def test_rerender_overwrites_in_place_without_orphans(tmp_path: Path, monkeypatc
     out = render_mod.render_composite(plan, base_dir=tmp_path)
 
     assert out == tmp_path / 'renders' / 'composite.mp4'
-    # Only the changed track's strip re-rendered (track-1 was reused).
-    assert len(calls) == 5  # first pass: 2 strips + assembly; second: 1 strip + assembly
+    layout = render_mod.composite_layout(plan)
+    chunk_key = render_mod._chunk_key(plan, layout, 0.0, 2.0)
     files = sorted(str(p.relative_to(tmp_path / 'renders'))
                    for p in (tmp_path / 'renders').rglob('*') if p.is_file())
-    assert files == ['composite.key', 'composite.mp4',
-                     'tracks/track-0.key', 'tracks/track-0.mp4',
-                     'tracks/track-1.key', 'tracks/track-1.mp4']
+    # composite + its key, two strips + their keys, exactly one piece per current
+    # segment (the old m piece was swept), exactly one chunk (the old one swept).
+    assert files == sorted([
+        'composite.key', 'composite.mp4',
+        f'composite/{chunk_key}.mp4',
+        'tracks/pieces/' + render_mod._segment_piece_key(
+            plan.tracks[0].segments[0], 768, 448) + '.mp4',
+        'tracks/pieces/' + render_mod._segment_piece_key(
+            plan.tracks[1].segments[0], 768, 448) + '.mp4',
+        'tracks/track-0.key', 'tracks/track-0.mp4',
+        'tracks/track-1.key', 'tracks/track-1.mp4'])
 
 
 def test_removed_track_strip_is_cleaned_up(tmp_path: Path, monkeypatch) -> None:
@@ -492,7 +553,7 @@ def test_corrupt_composite_is_deleted_not_cached(tmp_path: Path, monkeypatch) ->
     calls: list[list[str]] = []
     _install_validating_ffmpeg(
         monkeypatch, calls,
-        corrupt_when=lambda src: not src.name.startswith('track-'))
+        corrupt_when=lambda src: src.name == 'composite.mp4')
 
     plan = _plan([_seg(clip='m')], [_seg(clip='l')])
     with pytest.raises(RuntimeError):
@@ -501,9 +562,12 @@ def test_corrupt_composite_is_deleted_not_cached(tmp_path: Path, monkeypatch) ->
     assert not (tmp_path / 'renders' / 'composite.mp4').exists()
     # No sidecar stamp either — nothing claims the failed render is fresh.
     assert not (tmp_path / 'renders' / 'composite.key').exists()
-    # The validated strips stay cached so the retry only redoes assembly.
+    # The validated pieces, strips and chunks stay cached so the retry only
+    # redoes the final splice.
     tracks_dir = tmp_path / 'renders' / 'tracks'
     assert len(list(tracks_dir.glob('track-*.mp4'))) == 2
+    assert len(list((tracks_dir / 'pieces').glob('*.mp4'))) == 2
+    assert len(list((tmp_path / 'renders' / 'composite').glob('*.mp4'))) == 1
 
 
 def test_corrupt_strip_is_deleted_and_raises(tmp_path: Path, monkeypatch) -> None:
@@ -515,8 +579,8 @@ def test_corrupt_strip_is_deleted_and_raises(tmp_path: Path, monkeypatch) -> Non
     with pytest.raises(RuntimeError):
         render_mod.render_composite(plan, base_dir=tmp_path)
 
-    # The strip that failed validation is gone (a retry re-renders it), and no
-    # composite was written from garbage input.
+    # The strip that failed validation is gone (a retry re-splices it from its
+    # cached pieces), and no composite was written from garbage input.
     assert not list((tmp_path / 'renders' / 'tracks').glob('track-*.mp4'))
     assert not (tmp_path / 'renders' / 'composite.mp4').exists()
 
@@ -526,10 +590,11 @@ def test_render_leaves_no_temp_files(tmp_path: Path, monkeypatch) -> None:
     _install_fake_ffmpeg(monkeypatch, calls)
     render_mod.render_composite(_plan([_seg(clip='m')], [_seg(clip='l')]),
                                 base_dir=tmp_path)
-    # Atomic writes go through hidden .part.mp4 temp files; none may outlive
-    # the render (os.walk sees dotfiles, which pathlib's glob may skip).
+    # Atomic writes go through hidden .part.mp4 temp files and the concat splices
+    # through hidden list files; none may outlive the render (os.walk sees
+    # dotfiles, which pathlib's glob may skip).
     leftovers = [f for _, _, names in os.walk(tmp_path) for f in names
-                 if '.part.mp4' in f]
+                 if '.part.mp4' in f or '-concat.txt' in f]
     assert not leftovers
 
 

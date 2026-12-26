@@ -114,10 +114,11 @@ def get_clip(filename: str) -> FileResponse:
 
 
 # ---------------------------------------------------------------------------
-# Derived renders — fixed-name artifacts the app rendered from project media
-# (composite.mp4, tracks/track-<n>.mp4, audio.m4a), kept in renders/ so they
-# never mix with the raw clips/ folder. Re-renders overwrite them in place; a
-# .key sidecar beside each records the content key it was rendered from.
+# Derived renders — artifacts rendered from project media (composite.mp4,
+# tracks/track-<n>.mp4 + pieces/, composite/<chunk>.mp4, audio.m4a), kept in
+# renders/ so they never mix with the raw clips/ folder. Fixed-name files carry
+# a .key sidecar recording the content key they were rendered from; pieces and
+# chunks are content-addressed by their own keys.
 # ---------------------------------------------------------------------------
 @router.get("/projects/renders/{filename}")
 def get_render(filename: str) -> FileResponse:

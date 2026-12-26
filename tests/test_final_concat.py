@@ -1,0 +1,266 @@
+"""Tests for the incremental final export (backend/render.py concat_segments):
+the whole-plan key that makes an unchanged Render a no-op, the uniform-size
+stream-copy path vs. the mixed-size cached-pieces path, per-segment piece reuse
+when one clip changes, and garbage collection of stale pieces.
+
+Run with pytest from the project root:
+
+    .venv/bin/python -m pytest tests/test_final_concat.py
+"""
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import backend.render as render_mod
+from backend.models import DEFAULT_FPS, RenderPlan, Segment, Track
+
+
+def _clip(name: str) -> str:
+    """A fake content-addressed clip path (the key only uses its file name)."""
+    return f'/fake/project/clips/{name}.mp4'
+
+
+def _seg(seconds: float = 2.0, clip: str = 'a', status: str = 'done') -> Segment:
+    seg = Segment(duration_frames=int(round(seconds * DEFAULT_FPS)), status=status)
+    if status == 'done':
+        seg.output_path = _clip(clip or seg.id)
+    return seg
+
+
+def _plan(*tracks: list[Segment]) -> RenderPlan:
+    plan = RenderPlan(width=768, height=448)
+    plan.tracks = [Track(segments=list(t)) for t in tracks] if tracks else [Track()]
+    return plan
+
+
+def _install_fake_ffmpeg(monkeypatch, calls: list[list[str]],
+                         sizes: dict[str, tuple[int, int]] | None = None) -> None:
+    """Replace the render module's probes + subprocess.run with recorders; every
+    'ffmpeg' render call fakes success by writing a placeholder at its output
+    path. Decode-validation passes (argv ending in '-', the null muxer) are
+    answered as clean and *not* recorded — ``calls`` holds only renders. Clip
+    sizes come from ``sizes`` (keyed by file name); unlisted clips probe as
+    768x448."""
+    def fake_run(cmd, **kwargs):
+        cmd = [str(c) for c in cmd]
+        if cmd[-1] == '-':  # validation pass: report a clean decode
+            return SimpleNamespace(returncode=0, stderr='')
+        calls.append(cmd)
+        out = Path(cmd[-1])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b'fake')
+        return SimpleNamespace(returncode=0, stderr='')
+
+    monkeypatch.setattr(render_mod.subprocess, 'run', fake_run)
+    if sizes is None:
+        monkeypatch.setattr(render_mod, 'probe_video_size', lambda p: (768, 448))
+    else:
+        def probe(p):
+            return sizes.get(Path(p).name, (768, 448))
+        monkeypatch.setattr(render_mod, 'probe_video_size', probe)
+    monkeypatch.setattr(render_mod, 'probe_duration', lambda p: None)
+
+
+def _inputs_of(cmd: list[str]) -> list[str]:
+    return [cmd[i + 1] for i, a in enumerate(cmd) if a == '-i']
+
+
+def _is_copy_splice(cmd: list[str]) -> bool:
+    """True when the call is a concat-demuxer stream-copy splice."""
+    return '-f' in cmd and 'concat' in cmd and '-c' in cmd and 'copy' in cmd
+
+
+# --- whole-plan key gate ------------------------------------------------------
+
+def test_unchanged_plan_makes_render_a_noop(tmp_path: Path, monkeypatch) -> None:
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls)
+    monkeypatch.setattr(render_mod, 'project_dir', lambda: tmp_path)
+    plan = _plan([_seg(clip='a'), _seg(clip='b')])
+
+    out = render_mod.concat_segments(plan)
+    assert out == tmp_path / 'final.mp4'
+    assert len(calls) == 1  # one stream-copy splice
+
+    # Unchanged plan: the sidecar key matches — nothing runs.
+    render_mod.concat_segments(plan)
+    assert len(calls) == 1
+    assert (tmp_path / 'final.key').read_text() == render_mod._final_key(
+        [s.output_path for s in plan.tracks[0].segments],
+        [(768, 448)] * 2, [])
+
+
+def test_audio_edit_invalidates_the_key(tmp_path: Path, monkeypatch) -> None:
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls)
+    monkeypatch.setattr(render_mod, 'project_dir', lambda: tmp_path)
+    plan = _plan([_seg(clip='a')])
+    # An audio track whose segments hold audio clips.
+    audio = Track(kind='audio', segments=[_seg(seconds=3.0, clip='snd')])
+    audio.segments[0].output_path = _clip('snd.m4a')
+    plan.tracks.append(audio)
+
+    render_mod.concat_segments(plan)
+    # Splice + audio bed encode + mux (the mux is a third ffmpeg call).
+    assert len(calls) == 3
+
+    # Swap the soundtrack: picture is untouched, but the key changes — the export
+    # rebuilds (splice re-runs; the bed re-encodes under its own key; mux again).
+    plan.tracks[-1].segments[0].output_path = _clip('snd2.m4a')
+    render_mod.concat_segments(plan)
+    assert len(calls) == 6  # +splice, +bed encode, +mux
+
+
+# --- uniform-size stream-copy path --------------------------------------------
+
+def test_uniform_sizes_splice_sources_directly(tmp_path: Path, monkeypatch) -> None:
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls, sizes={'a.mp4': (1920, 1080),
+                                                     'b.mp4': (1920, 1080)})
+    monkeypatch.setattr(render_mod, 'project_dir', lambda: tmp_path)
+    plan = _plan([_seg(clip='a'), _seg(clip='b')])
+
+    render_mod.concat_segments(plan)
+    assert len(calls) == 1
+    splice = calls[0]
+    # Stream-copy concat of the source clips themselves — no re-encode, no pieces.
+    assert _is_copy_splice(splice)
+    assert not (tmp_path / 'renders' / 'final' / 'pieces').exists()
+
+
+# --- mixed-size cached-pieces path --------------------------------------------
+
+def test_mixed_sizes_render_and_cache_pieces(tmp_path: Path, monkeypatch) -> None:
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls, sizes={'wide.mp4': (1920, 1080),
+                                                     'tall.mp4': (1080, 1920)})
+    monkeypatch.setattr(render_mod, 'project_dir', lambda: tmp_path)
+    plan = _plan([_seg(clip='wide'), _seg(clip='tall')])
+
+    render_mod.concat_segments(plan)
+    # Two piece renders + one splice.
+    assert len(calls) == 3
+    pieces_dir = tmp_path / 'renders' / 'final' / 'pieces'
+    assert len(list(pieces_dir.glob('*.mp4'))) == 2
+
+    # Each piece is letterbox-fitted into the largest dimensions seen (1920x1920).
+    piece_calls = [c for c in calls if '-vf' in c]
+    vfs = [c[c.index('-vf') + 1] for c in piece_calls]
+    assert any('scale=1920:1920:force_original_aspect_ratio=decrease,'
+               'pad=1920:1920:(ow-iw)/2:(oh-ih)/2' in vf for vf in vfs)
+
+    # The splice is a stream-copy concat of the cached pieces.
+    splice = calls[-1]
+    assert _is_copy_splice(splice)
+
+
+def test_changing_one_clip_only_reencodes_its_piece(tmp_path: Path, monkeypatch) -> None:
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls, sizes={'a.mp4': (1920, 1080),
+                                                     'b.mp4': (1080, 1920),
+                                                     'c.mp4': (640, 360)})
+    monkeypatch.setattr(render_mod, 'project_dir', lambda: tmp_path)
+    plan = _plan([_seg(clip='a'), _seg(clip='b'), _seg(clip='c')])
+
+    render_mod.concat_segments(plan)
+    assert len(calls) == 4  # three pieces + splice
+
+    # Swap the middle clip for another portrait one (same box: max is still
+    # 1920x1920): only its piece re-renders; the other two are reused.
+    plan.tracks[0].segments[1].output_path = _clip('b2')
+    monkeypatch.setattr(render_mod, 'probe_video_size',
+                        lambda p: {'a.mp4': (1920, 1080), 'b2.mp4': (1080, 1920),
+                                   'c.mp4': (640, 360)}.get(Path(p).name))
+    render_mod.concat_segments(plan)
+    assert len(calls) == 6  # +1 piece, +splice
+
+    pieces_dir = tmp_path / 'renders' / 'final' / 'pieces'
+    pieces = sorted(p.name for p in pieces_dir.glob('*.mp4'))
+    assert len(pieces) == 3  # a, b2, c — the old b piece was swept
+
+
+def test_stale_pieces_are_garbage_collected(tmp_path: Path, monkeypatch) -> None:
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls, sizes={'a.mp4': (1920, 1080),
+                                                     'b.mp4': (1080, 1920)})
+    monkeypatch.setattr(render_mod, 'project_dir', lambda: tmp_path)
+    plan = _plan([_seg(clip='a'), _seg(clip='b')])
+
+    render_mod.concat_segments(plan)
+    pieces_dir = tmp_path / 'renders' / 'final' / 'pieces'
+    assert len(list(pieces_dir.glob('*.mp4'))) == 2
+
+    # Drop one segment *and* replace the other with a same-size clip so the box
+    # stays mixed (1920x1920) — then only the dropped segment's piece is swept.
+    plan.tracks[0].segments = [_seg(clip='a'), _seg(clip='c')]
+    monkeypatch.setattr(render_mod, 'probe_video_size',
+                        lambda p: {'a.mp4': (1920, 1080), 'c.mp4': (1080, 1920)}.get(Path(p).name))
+    render_mod.concat_segments(plan)
+    pieces = sorted(p.name for p in pieces_dir.glob('*.mp4'))
+    assert len(pieces) == 2  # a + c; the old b piece was swept
+
+
+def test_switching_to_uniform_sizes_sweeps_pieces(tmp_path: Path, monkeypatch) -> None:
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls, sizes={'a.mp4': (1920, 1080),
+                                                     'b.mp4': (1080, 1920)})
+    monkeypatch.setattr(render_mod, 'project_dir', lambda: tmp_path)
+    plan = _plan([_seg(clip='a'), _seg(clip='b')])
+
+    render_mod.concat_segments(plan)
+    pieces_dir = tmp_path / 'renders' / 'final' / 'pieces'
+    assert len(list(pieces_dir.glob('*.mp4'))) == 2
+
+    # Replace the tall clip with another landscape one: now every source shares
+    # one size, so the export splices them directly and the old pieces are swept.
+    plan.tracks[0].segments[1].output_path = _clip('c.mp4')
+    monkeypatch.setattr(render_mod, 'probe_video_size', lambda p: (1920, 1080))
+    render_mod.concat_segments(plan)
+    splice = calls[-1]
+    assert _is_copy_splice(splice)
+    assert not pieces_dir.exists() or len(list(pieces_dir.glob('*.mp4'))) == 0
+
+
+# --- corrupt-output resilience -------------------------------------------------
+
+def test_corrupt_final_is_deleted_not_cached(tmp_path: Path, monkeypatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        cmd = [str(c) for c in cmd]
+        if cmd[-1] == '-':  # validation pass over its -i input
+            src = Path(cmd[cmd.index('-i') + 1])
+            bad = src.name == 'final.mp4'
+            return SimpleNamespace(returncode=0, stderr='corrupt' if bad else '')
+        calls.append(cmd)
+        out = Path(cmd[-1])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b'fake')
+        return SimpleNamespace(returncode=0, stderr='')
+
+    monkeypatch.setattr(render_mod.subprocess, 'run', fake_run)
+    monkeypatch.setattr(render_mod, 'probe_video_size', lambda p: (768, 448))
+    monkeypatch.setattr(render_mod, 'project_dir', lambda: tmp_path)
+    plan = _plan([_seg(clip='a')])
+
+    import pytest
+    with pytest.raises(RuntimeError):
+        render_mod.concat_segments(plan)
+
+    assert not (tmp_path / 'final.mp4').exists()
+    # No sidecar stamp either — nothing claims the failed export is fresh.
+    assert not (tmp_path / 'final.key').exists()
+
+
+def test_render_leaves_no_temp_files(tmp_path: Path, monkeypatch) -> None:
+    import os
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls, sizes={'a.mp4': (1920, 1080),
+                                                     'b.mp4': (1080, 1920)})
+    monkeypatch.setattr(render_mod, 'project_dir', lambda: tmp_path)
+    render_mod.concat_segments(_plan([_seg(clip='a'), _seg(clip='b')]))
+    # Atomic writes go through hidden .part.mp4 temp files and the concat splices
+    # through hidden list files; none may outlive the render.
+    leftovers = [f for _, _, names in os.walk(tmp_path) for f in names
+                 if '.part.mp4' in f or '-concat.txt' in f]
+    assert not leftovers

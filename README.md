@@ -91,22 +91,35 @@ ticks back to app.py so the timeline playhead follows along.
 
 ### Rendered composite preview
 Once every visible track's segments are rendered, ffmpeg pre-renders the same
-layout into a single mp4 (`backend/render.py`): per-track concat strips under
-`renders/tracks/` (content-addressed — only tracks whose clips or durations
-changed re-render), then one assembly pass that letterboxes each strip into its
-cell, `hflip`s mirror slots and freezes shorter tracks onto their last frame.
-The composite is cached as `renders/composite-<key>.mp4`, where the key hashes
-clip identities + durations + layout + resolution — so "the file exists" means
-"it's fresh".
+layout into a single mp4 (`backend/render.py`) — incrementally, so an edit only
+re-encodes what actually changed:
+
+1. **Pieces** — each segment is rendered once into a normalized clip cached under
+   `renders/tracks/pieces/<content-key>.mp4` (trim → fixed frame rate →
+   full-height fit to the track's size, mirror baked in; clip-less segments are
+   black). Untouched segments never re-encode.
+2. **Strips** — each track's strip (`renders/tracks/track-<n>.mp4`) is a
+   stream-copy concat of its cached pieces: no re-encode, so editing one segment
+   costs one small piece render instead of the whole track.
+3. **Chunks** — the timeline is cut into windows at every segment boundary across
+   the visible tracks; each window is rendered once (strips trimmed to it, fitted
+   into their cells, mirror slots flipped, shorter tracks frozen onto their last
+   frame) and cached under `renders/composite/<content-key>.mp4`. A window's key
+   covers its bounds plus the segments overlapping it — that's what marks a
+   portion of the timeline stale: only windows whose content changed re-render.
+4. **Splice** — `composite.mp4` is a stream-copy concat of the chunks, keeping
+   its fixed name and `.key` sidecar (the whole-plan key), so "the file exists
+   with this sidecar" means "it's fresh". Pieces/chunks no longer referenced by
+   the plan are swept after each render.
 
 app.py renders it automatically: once the plan has carried a renderable content
 key for ~1.5s without changing, an ffmpeg job runs in the background (live slots
 keep showing until its mp4 lands). The preview **auto-switches** to the rendered
 composite when one exists and falls back to live slots while it's missing or
 rendering; a small corner badge names the current mode (Live / Rendering… /
-Rendered). Failures back off for 15s so a bad clip can't spin ffmpeg, and stale
-composites/strips are pruned by mtime. The final export can reuse this same
-assembly pass with different encoding settings — it isn't wired up yet.
+Rendered). Failures back off for 15s so a bad clip can't spin ffmpeg. The final
+export can reuse this same assembly pass with different encoding settings — it
+isn't wired up yet.
 
 ## Storage
 A project is a folder: `timeline.json` (the plan, with backups before each
@@ -126,8 +139,12 @@ the rendered-composite pipeline (layout/key rules + mocked ffmpeg commands).
 
 ## Known gaps / TODOs
 - The final output doesn't composite tracks yet: `concat` still lays every
-  segment's clip end to end. The rendered preview already builds the right
-  thing (per-track strips + one assembly pass with `hflip` for mirror-right);
-  re-wiring "Render" onto it is the follow-up.
+  segment's clip end to end (main track first, side tracks appended). The
+  rendered preview already builds the right thing (pieces → per-track strips →
+  window chunks with `hflip` for mirror-right); re-wiring "Render" onto it is
+  the follow-up. The concat *is* incremental now: uniform-size clips splice
+  losslessly, mixed sizes cache letterbox-fitted pieces under
+  `renders/final/pieces/`, and a `.key` sidecar makes an unchanged Render click
+  a no-op.
 - Drag-in source clips with trim handles and a waveform on the timeline are
   still to come (trim/speed ffmpeg plumbing exists in `render.py`).
