@@ -14,10 +14,16 @@ from nicegui import ui
 
 from backend import storage
 from backend.api import router as api_router
+from backend.mcp_server import mount_mcp
 from backend.queue import render_queue
 from frontend.app import PORT, build_page
 
 nicegui_app.include_router(api_router, prefix='/api')
+
+# MCP endpoint for AI clients (OpenClaw, Claude Desktop, ...): streamable HTTP
+# at http://127.0.0.1:<port>/mcp, sharing this process's in-memory plan so its
+# edits show up in the open browser like the REST API's do.
+mount_mcp(nicegui_app)
 
 # Serves frontend/static/* at /static/* — without this, timeline.js and
 # timeline.css 404 silently and the canvas never gets drawn into.

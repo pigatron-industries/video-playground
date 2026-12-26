@@ -138,15 +138,43 @@ timeline and edit it while you watch:
 - `GET /api/projects/beats?analyze=true` — cached beat analysis (`bpm`, beats,
   energy sections, structural boundaries), or run the librosa pass on demand
 - `POST /api/projects/tracks/{i}/segments` — insert a segment (`before_id?`,
-  `duration?`; with Snap to Beat on and beats cached it spans 4 beats)
+  `duration?`, `clip?` — an absolute file path stored content-addressed and
+  assigned in the same call; with Snap to Beat on and beats cached it spans
+  4 beats)
 - `POST /api/projects/tracks/{i}/fill` — append segments up to `target_end`
-- `PATCH /api/segments/{id}` — set `duration` (seconds), `prompt`, `mirror`
+- `PATCH /api/segments/{id}` — set `duration` (seconds), `prompt`, `mirror`,
+  or `clip` (a content-addressed filename in `clips/`)
 - `DELETE /api/segments/{id}`, `POST /api/segments/{id}/duplicate`
 
 Edits mutate the same in-memory plan the UI uses and are saved to
 `timeline.json`; an open page picks them up within ~0.5 s via its live-refresh
 timer (it fingerprints the layout and beat cache, so internal edits never cause
 a redundant redraw).
+
+## MCP server
+The same operations are exposed as [MCP](https://modelcontextprotocol.io) tools
+for AI clients like OpenClaw or Claude Desktop. The app serves them over
+streamable HTTP at `http://127.0.0.1:8099/mcp`, sharing the running process's
+in-memory plan — so MCP edits appear in the open browser just like REST ones.
+
+Tools: `get_project_state`, `get_beats` (`analyze?`), `insert_segment`
+(`track_idx`, `before_id?`, `duration?`, `snap_to_beats?`, `clip?`),
+`fill_track`, `update_segment`, `delete_segment`, `duplicate_segment`.
+
+Client config (OpenClaw / Claude-style JSON):
+```json
+{
+  "mcpServers": {
+    "keyframe-timeline": {
+      "url": "http://127.0.0.1:8099/mcp"
+    }
+  }
+}
+```
+
+Clients that only speak stdio can run `python -m backend.mcp_server` instead —
+it reopens the last project from `config.json`, but it's a separate process, so
+an already-open browser won't see its edits until reload.
 
 ## Tests
 ```bash
