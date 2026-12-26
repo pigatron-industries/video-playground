@@ -78,19 +78,11 @@ export default {
                 display:flex;align-items:center;background:#1a1a1e;box-sizing:border-box"
          @dragover.capture="onDragOver" @dragleave.capture="onDragLeave" @drop.capture="onDrop">
       <div ref="stage" style="position:relative;flex-shrink:0;line-height:0">
+        <!-- The playhead is drawn into this canvas via a narrow strip redraw
+             (drawPlayheadCanvas) — see the drawing section below. -->
         <canvas ref="canvas"
                 style="display:block;cursor:default"
                 @mousedown="onDown" @mousemove="onMove" @click="onClick"></canvas>
-        <!-- The playhead rides on a thin DOM layer moved by transform instead of
-             being drawn into the canvas: during playback the (potentially very
-             wide) canvas is never touched, so each frame costs one compositor
-             layer move rather than re-uploading the whole canvas texture. -->
-        <div ref="playheadEl"
-             style="position:absolute;left:0;top:0;width:11px;pointer-events:none;visibility:hidden;will-change:transform">
-          <div ref="phLine" style="position:absolute;left:4.5px;top:6px;width:2px;background:#4dd0e1"></div>
-          <div style="position:absolute;left:1px;top:23.5px;width:9px;height:9px;
-                      border-radius:50%;background:#4dd0e1"></div>
-        </div>
       </div>
     </div>
   `,
@@ -207,7 +199,6 @@ export default {
     selected:       { handler(v) { this.localSelected = v ? { track: v.track, id: v.id } : null; this.invalidate(); },
                       deep: true, immediate: true },
     cursor(v) {
-      console.log(`[timeline] cursor prop push: ${v}`);  // TEMP DEBUG
       // A prop push far from the locally-scrubbed time takes over (playhead
       // follow during playback, selection jumps); anything close is just the
       // echo of our own seek — keep the local value until it converges.
@@ -272,40 +263,23 @@ export default {
       if (this.scrubbing) return;
       const t = e.detail && e.detail.t;
       if (t == null) return;
-      // TEMP DEBUG — broadcast arrival rate, once/sec.
-      const now = performance.now();
-      this._dbgN = (this._dbgN || 0) + 1;
-      if (!this._dbgAt) this._dbgAt = now;
-      if (now - this._dbgAt >= 1000) {
-        console.log(`[timeline] ${this._dbgN} vp-playhead events/sec, t=${t.toFixed(2)}s`);
-        this._dbgN = 0; this._dbgAt = now;
-      }
-      try {
-        this.localCursor = t;
-        this._lastPlayheadAt = now;
-        this.draw();  // composite only — the cached static layer is untouched
-      } catch (err) {
-        console.error('[timeline] playhead draw failed:', err);  // TEMP DEBUG
-      }
+      this.localCursor = t;
+      this._lastPlayheadAt = performance.now();
+      // A broadcast supersedes a stale scrub: after a ruler scrub ends,
+      // scrubT lingers (waiting for the cursor-prop echo to converge), but if
+      // the compositor is actively broadcasting — playback or a seek — that
+      // clock is authoritative. Without this, effCursor keeps returning the
+      // old scrubT and the visible playhead sits frozen while video advances,
+      // only "catching up" once echoes finally clear scrubT seconds later.
+      if (this.scrubT != null) this.scrubT = null;
+      this.draw();  // composite + playhead strip — static layer untouched
     };
     window.addEventListener('vp-playhead', this._onPlayhead);
-    console.log('[timeline] mounted, vp-playhead listener attached');  // TEMP DEBUG
-    // TEMP DEBUG — A/B test the frame-rate cap live during playback:
-    //   __vpAB.hideAll()      → hide the whole timeline widget (canvas + overlay)
-    //   __vpAB.showAll()      → put it back
-    //   __vpAB.hideCanvas()   → keep layout, hide only the big canvas
-    //   __vpAB.showCanvas()
-    // !important so Vue's style-attribute patches on re-render can't wipe it.
-    window.__vpAB = {
-      hideAll: () => { this.$el.style.setProperty('display', 'none', 'important'); },
-      showAll: () => { this.$el.style.removeProperty('display'); },
-      hideCanvas: () => { this.$refs.canvas.style.visibility = 'hidden'; },
-      showCanvas: () => { this.$refs.canvas.style.visibility = ''; },
-    };
     this.resize();
   },
 
   beforeUnmount() {
+    if (this._invTimer) clearTimeout(this._invTimer);
     window.removeEventListener('mouseup', this.onUp);
     window.removeEventListener('vp-playhead', this._onPlayhead);
     document.removeEventListener('dragend', this._onDragEnd, true);
@@ -392,26 +366,7 @@ export default {
       // Height fits the visible rows plus a bottom margin (mirrored by
       // timeline.timeline_height on the Python side).
       c.height = rows.length ? rows[rows.length - 1].top + SEG_H + 40 : SEG_TOP;
-      // The playhead overlay's line spans from just under the ruler down past
-      // the last row (same geometry the canvas version used).
-      const phLine = this.$refs.phLine;
-      if (phLine) {
-        const bottom = rows.length ? rows[rows.length - 1].top + SEG_H : RULER_Y;
-        phLine.style.height = Math.max(0, bottom + 8 - 6) + 'px';
-      }
       this.invalidate();  // canvas resized — the cached layer must be re-rendered
-      // TEMP DEBUG — surface size vs GPU texture limit: a canvas wider than
-      // MAX_TEXTURE_SIZE falls back to software compositing, which can cap
-      // the whole page's frame rate.
-      if (!this._dbgSizeLogged) {
-        this._dbgSizeLogged = true;
-        let maxTex = '?';
-        try {
-          const gl = document.createElement('canvas').getContext('webgl');
-          if (gl) maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
-        } catch (_) { /* no webgl */ }
-        console.log(`[timeline] canvas ${c.width}x${c.height}, GPU MAX_TEXTURE_SIZE=${maxTex}`);
-      }
     },
 
     // The right edge of a segment within EDGE_TOL of x (inside that row's band).
@@ -457,8 +412,8 @@ export default {
       // Everything except the playhead (ruler, beats, energy strip, track rows,
       // structure lines, drag highlights) is cached in an off-screen canvas and
       // only re-rendered when something it depends on changes (invalidate()).
-      // The playhead lives on a DOM overlay (see updatePlayhead), so playback
-      // follow never touches this canvas at all — no per-frame texture upload.
+      // The playhead is drawn on top via a narrow strip redraw (drawPlayheadCanvas),
+      // so playback follow never re-renders the whole static layer.
       if (!this._bg || this._bg.width !== canvas.width || this._bg.height !== canvas.height) {
         this._bg = document.createElement('canvas');
         this._bg.width = canvas.width;
@@ -472,24 +427,71 @@ export default {
         ctx.clearRect(0, 0, canvas.width, canvas.height);
         ctx.drawImage(this._bg, 0, 0);
         this._bgDirty = false;
+        this._lastPhX = null;  // fresh surface — old playhead strip is gone
       }
-      this.updatePlayhead();
+      // The playhead is drawn into the canvas (strip redraw) so the browser
+      // commits it on the next paint. Firefox was committing a DOM-overlay
+      // transform seconds late during playback; canvas draws don't have that
+      // lazy-layer deferral.
+      this.drawPlayheadCanvas();
     },
 
-    // Position the playhead overlay at the current time (null hides it). A
-    // transform move — compositor-only, no main-thread paint, no canvas work.
-    updatePlayhead() {
-      const ph = this.$refs.playheadEl;
-      if (!ph) return;
+    // Draw the playhead into the canvas: a thin vertical line plus the ruler
+    // dot, over the cached static layer. Only the strip around the previous
+    // position is restored from _bg, so per-frame cost stays ~constant no
+    // matter how wide the timeline is — and unlike the DOM overlay, a canvas
+    // draw is committed by the browser on the next paint without lazy-layer
+    // deferral (Firefox was committing the overlay's transform seconds late).
+    drawPlayheadCanvas() {
+      const ctx = this.ctx;
+      const canvas = this.$refs.canvas;
+      if (!ctx || !canvas) return;
       const t = this.effCursor;
-      if (t == null) { ph.style.visibility = 'hidden'; return; }
-      ph.style.visibility = 'visible';
-      ph.style.transform = `translateX(${this.timeToX(t) - 5.5}px)`;
+      const x = t == null ? null : this.timeToX(t);
+      // Restore the strip where the old playhead was, from the cached layer.
+      const PH_PAD = 8;
+      if (this._lastPhX != null) {
+        const sx = Math.max(0, Math.round(this._lastPhX - PH_PAD));
+        const w = Math.min(canvas.width - sx, PH_PAD * 2);
+        ctx.clearRect(sx, 0, w, canvas.height);
+        if (this._bg) ctx.drawImage(this._bg, sx, 0, w, canvas.height, sx, 0, w, canvas.height);
+      }
+      this._lastPhX = x;
+      if (x == null) return;
+      const rows = this.visRows();
+      const bottom = rows.length ? rows[rows.length - 1].top + SEG_H : RULER_Y;
+      ctx.save();
+      ctx.strokeStyle = '#4dd0e1';
+      ctx.fillStyle = '#4dd0e1';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(x, 6);
+      ctx.lineTo(x, bottom + 8);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(x, RULER_Y, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
     },
 
     // Mark the cached static layer stale and repaint — every change to tracks,
     // statuses, beats, selection or drag highlights goes through here.
-    invalidate() { this._bgDirty = true; this.draw(); },
+    //
+    // Coalesced on a timer (not rAF: Firefox starves rAF to ~0Hz on this page
+    // under load, which would freeze the static layer for seconds). Bursts of
+    // invalidates — e.g. a wave of prop pushes during playback — collapse into
+    // one re-render. While the compositor is broadcasting (playback), the
+    // window stretches to ~2.5Hz: status/thumbnail pushes don't need
+    // frame-accurate repaints, and each full static render is expensive.
+    invalidate() {
+      this._bgDirty = true;
+      if (this._invTimer) return;
+      const playing = performance.now() - (this._lastPlayheadAt || 0) < 300;
+      this._invTimer = setTimeout(() => {
+        this._invTimer = null;
+        if (this._bgDirty) this.draw();
+      }, playing ? 400 : 0);
+    },
 
     renderStatic(ctx) {
       const canvas = this.$refs.canvas;
@@ -912,12 +914,31 @@ export default {
     markThumbReady(entry) {
       if (entry.ready) return;
       entry.ready = true;
+      // Snapshot the decoded frame into an ImageBitmap once. Blitting from a
+      // <video> element goes through Firefox's media pipeline on every draw —
+      // with several segments that made each full static render ~80ms and
+      // saturated the main thread during playback. A bitmap is a plain texture
+      // and blits in microseconds; downscaled to roughly chip size so memory
+      // stays small. Until it lands, draws fall back to the video element.
+      const v = entry.video;
+      if (v.videoWidth && typeof createImageBitmap === 'function') {
+        try {
+          const w = Math.min(v.videoWidth, 512);
+          const h = Math.max(1, Math.round(w * v.videoHeight / v.videoWidth));
+          createImageBitmap(v, { resizeWidth: w, resizeHeight: h, resizeQuality: 'low' })
+            .then((bmp) => { entry.bitmap = bmp; this.invalidate(); })
+            .catch(() => { /* keep blitting from the video element */ });
+        } catch (_) { /* older browsers — video-element fallback */ }
+      }
       this.invalidate();  // repaint so the freshly decoded frame shows up
     },
 
     disposeThumb(url) {
       const entry = this._thumbCache && this._thumbCache[url];
       if (!entry) return;
+      if (entry.bitmap && entry.bitmap.close) {
+        try { entry.bitmap.close(); } catch (_) { /* best-effort */ }
+      }
       const v = entry.video;
       try { v.pause(); } catch (_) { /* never played */ }
       v.removeAttribute('src');
@@ -934,22 +955,25 @@ export default {
       this._thumbHost = null;
     },
 
-    // The decoded frame element for a segment, or null while it has no clip /
-    // hasn't finished loading.
+    // The decoded frame for a segment (ImageBitmap once snapshotted, else the
+    // video element), or null while it has no clip / hasn't finished loading.
     thumbFor(segId) {
       const url = this.segmentThumbs && this.segmentThumbs[segId];
       if (!url) return null;
       const entry = this._thumbCache && this._thumbCache[url];
-      return entry && entry.ready ? entry.video : null;
+      if (!entry || !entry.ready) return null;
+      return entry.bitmap || entry.video;
     },
 
-    // Draw a video frame filling (x, y, w, h), cover-cropped like object-fit:cover.
-    drawImageCover(ctx, video, x, y, w, h) {
-      const vw = video.videoWidth, vh = video.videoHeight;
+    // Draw a frame filling (x, y, w, h), cover-cropped like object-fit:cover.
+    // Accepts an ImageBitmap (.width/.height) or a <video> element
+    // (.videoWidth/.videoHeight).
+    drawImageCover(ctx, src, x, y, w, h) {
+      const vw = src.videoWidth || src.width, vh = src.videoHeight || src.height;
       if (!vw || !vh) return;
       const scale = Math.max(w / vw, h / vh);
       const dw = vw * scale, dh = vh * scale;
-      ctx.drawImage(video, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+      ctx.drawImage(src, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
     },
 
     // ---- events out -------------------------------------------------------

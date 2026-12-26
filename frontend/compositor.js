@@ -113,6 +113,7 @@ export default {
       overlays: [],               // per-slot placeholder text (null = show video)
       flips: [],                  // per-slot horizontal-flip state (XOR of slot + segment mirror)
       lastCursorSeq: -1,          // highest cursor.seq already applied
+      _frameGen: 0,               // playback-loop generation (see togglePlay)
     };
   },
 
@@ -171,26 +172,6 @@ export default {
   mounted() {
     this.applyAll(true);
     this.refreshTimeText();
-    // TEMP DEBUG — report main-thread blocks >50ms (what starves rAF).
-    try {
-      new PerformanceObserver((list) => {
-        for (const entry of list.getEntries()) {
-          console.log(`[longtask] ${entry.duration.toFixed(0)}ms at t=${this.t.toFixed(2)}s`);
-        }
-      }).observe({ entryTypes: ['longtask'] });
-    } catch (_) { /* not supported */ }
-    // TEMP DEBUG — bare rAF chain doing nothing but counting: the page's raw
-    // frame rate, independent of anything in _frame.
-    this._dbgBareN = 0;
-    const bare = () => { this._dbgBareN++; requestAnimationFrame(bare); };
-    requestAnimationFrame(bare);
-    // TEMP DEBUG — hide the whole compositor widget (videos + toolbar) live:
-    window.__vpComp = {
-      hideAll: () => { this.$el.style.setProperty('display', 'none', 'important'); },
-      showAll: () => { this.$el.style.removeProperty('display'); },
-      hideVideos: () => { for (const v of this.$refs.videos || []) v.style.visibility = 'hidden'; },
-      showVideos: () => { for (const v of this.$refs.videos || []) v.style.visibility = ''; },
-    };
   },
 
   beforeUnmount() {
@@ -406,16 +387,25 @@ export default {
       this.playing = true;
       this._lastFrame = performance.now();
       this._lastTick = 0;
-      console.log('[compositor] playback started');  // TEMP DEBUG
-      // TEMP DEBUG — independent timer probe: fires even when paint is slow,
-      // so timerN/s vs fps separates main-thread starvation from paint-bound.
-      this._dbgTimerN = 0;
-      clearInterval(this._dbgTimer);
-      this._dbgTimer = setInterval(() => { this._dbgTimerN++; }, 16);
       // Start/resume every slot's element now rather than waiting for the first
       // animation frame (applyAll plays anything that should be running).
       this.applyAll(false);
-      this._raf = requestAnimationFrame(this._frame);
+      // The playback clock rides a timer, not requestAnimationFrame: Firefox
+      // throttles rAF to a few Hz on this page (while setInterval keeps firing
+      // at ~60Hz), and the playhead is only as smooth as this clock. A 16ms
+      // interval also runs at display-ish rate in Chrome (~62Hz).
+      //
+      // Generation guard: every start bumps _frameGen and stamps it into the
+      // scheduled callback. If two loops ever end up running (a stale interval
+      // from a previous session, or a second component instance), only the one
+      // carrying the current generation advances the clock — older ones return
+      // immediately and stop rescheduling, so t can never be driven twice.
+      const gen = ++this._frameGen;
+      clearInterval(this._frameTimer);
+      this._frameTimer = setInterval(() => {
+        if (gen !== this._frameGen) return;  // superseded — drop this loop
+        this._frame(performance.now());
+      }, 16);
     },
 
     _frame(now) {
@@ -423,9 +413,6 @@ export default {
       const dt = (now - this._lastFrame) / 1000;
       this._lastFrame = now;
       this.t += dt;
-      // TEMP DEBUG — playback frame rate + per-frame applyAll cost, once/sec.
-      this._dbgN = (this._dbgN || 0) + 1;
-      if (!this._dbgAt) this._dbgAt = now;
       if (this.t >= this.maxEnd) {
         if (this.loop) {
           this.t = 0;
@@ -438,16 +425,10 @@ export default {
       }
       // Elements play natively; this only swaps src at segment boundaries,
       // corrects elements that drifted past SEEK_EPS, and resumes paused ones.
-      const t0 = performance.now();  // TEMP DEBUG
       this.applyAll(false);
-      this._dbgApply = (this._dbgApply || 0) + (performance.now() - t0);  // TEMP DEBUG
       // The timeline playhead follows this clock locally every frame — no
       // server round trip (the throttled 'tick' below stays the sync path).
       this.broadcastTime();
-      if (now - this._dbgAt >= 1000) {  // TEMP DEBUG — once-per-second report
-        console.log(`[compositor] ${this._dbgN} fps, bare=${this._dbgBareN}/s, timer=${this._dbgTimerN}/s, applyAll=${this._dbgApply.toFixed(1)}ms/s, t=${this.t.toFixed(2)}s`);
-        this._dbgN = 0; this._dbgAt = now; this._dbgApply = 0; this._dbgTimerN = 0; this._dbgBareN = 0;
-      }
       if (now - (this._lastText || 0) > TIME_TEXT_MS) {
         this.refreshTimeText();
         this._lastText = now;
@@ -456,14 +437,16 @@ export default {
         this._lastTick = now;
         this.$emit('tick', { t: round3(this.t) });
       }
-      this._raf = requestAnimationFrame(this._frame);
+      // Driven by _frameTimer (setInterval), not rAF — see togglePlay.
     },
 
     stopPlayback(emitFinal) {
       const wasPlaying = this.playing;
       this.playing = false;
-      clearInterval(this._dbgTimer);  // TEMP DEBUG
-      if (this._raf) cancelAnimationFrame(this._raf);
+      // Bump the generation so any stale loop still holding an old handle drops
+      // out on its next tick instead of keeping the clock (and broadcasts) alive.
+      this._frameGen = (this._frameGen || 0) + 1;
+      clearInterval(this._frameTimer);
       for (const v of this.$refs.videos || []) v.pause();
       const a = this.$refs.audio;
       if (a) a.pause();
