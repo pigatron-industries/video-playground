@@ -142,7 +142,7 @@ def test_tracks_round_trip_through_json() -> None:
     raw = plan.model_dump_json()
     data = json.loads(raw)
     # The saved shape is project settings + tracks; the legacy flat list is gone.
-    assert set(data) == {'width', 'height', 'tracks', 'snap_to_beats'}
+    assert set(data) == {'width', 'height', 'tracks', 'snap_to_beats', 'beat_onset'}
 
     reloaded = RenderPlan.model_validate_json(raw)
     assert len(reloaded.tracks) == 2
@@ -164,3 +164,18 @@ def test_snap_to_beats_defaults_off_for_older_files() -> None:
     # key — they load with snapping off rather than failing.
     plan = RenderPlan.model_validate({'width': 768, 'height': 448, 'tracks': []})
     assert plan.snap_to_beats is False
+
+
+def test_beat_onset_round_trips() -> None:
+    # The manually chosen onset beat (bar 1) travels with the project file so it
+    # survives cache invalidation when the audio bed changes.
+    plan = RenderPlan(beat_onset=3)
+    reloaded = RenderPlan.model_validate_json(plan.model_dump_json())
+    assert reloaded.beat_onset == 3
+
+
+def test_beat_onset_defaults_none_for_older_files() -> None:
+    # timeline.json files saved before the field existed lack the key — they
+    # load with no stored onset (librosa's first detected beat) rather than failing.
+    plan = RenderPlan.model_validate({'width': 768, 'height': 448, 'tracks': []})
+    assert plan.beat_onset is None

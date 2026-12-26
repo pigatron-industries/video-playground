@@ -178,13 +178,18 @@ Librosa pulls in: scipy, soundfile, numba, scikit-learn, pooch, and others (~150
   itself is drawn as a bright cyan tick with a small triangle above the ruler.
   Beat snapping / Insert / Fill are unaffected — they lock to nearest beats, not
   to the phase.
-- **Persistence**: `save_beat_onset()` in `backend/beats.py` writes the chosen
-  index into the cached analysis (`renders/beats.json` → `result['onset']`), so
-  reopening the project restores it. A fresh analysis writes no onset (back to
-  beat 0); the widget adopts whatever index the pushed beats carry.
+- **Persistence**: the chosen index is stored in two places. The project file
+  (`timeline.json` → `RenderPlan.beat_onset`) is the durable one — it survives
+  cache invalidation, so an audio edit that forces a fresh analysis doesn't lose
+  the choice; `push_beats()` re-applies it (clamped to the beat list) whenever
+  beats are pushed. `save_beat_onset()` in `backend/beats.py` also writes it into
+  the cached analysis (`renders/beats.json` → `result['onset']`) as a fast path;
+  when both exist, the plan's choice wins. Older project files without the key
+  load with no stored onset (beat 0). The widget adopts whatever index the pushed
+  beats carry.
 - **Wiring**: the widget emits `'beatonset' {index, t}`; `app.py` stores it on
-  the in-memory beats state, echoes it back to the ruler, and persists it via
-  the cache helper (with a confirmation toast).
+  the in-memory beats state, echoes it back to the ruler, saves it into the plan
+  and the cache (with a confirmation toast).
 
 ## Testing
 - Unit tests for cache logic, key generation, plan extraction, head/tail extension, energy banding, structural segmentation, and onset persistence (`tests/test_beats.py`).

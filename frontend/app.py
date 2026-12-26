@@ -582,6 +582,14 @@ def build_page() -> None:
             (``beats['energy']`` / ``beats['structure']``, if present) go to the
             ruler's strip and the section-divider lines at the same time."""
             state['beats'] = beats if (beats and beats.get('beats')) else None
+            # A manually chosen onset (bar 1) travels with the project file, so
+            # it survives cache invalidation — re-analyzing after an audio edit
+            # writes no onset of its own. The cached result may carry one too;
+            # the plan's choice wins when both exist.
+            if state['beats']:
+                idx = load_plan().beat_onset if is_open() else None
+                if idx is not None and 0 <= idx < len(state['beats']['beats']):
+                    state['beats'] = {**state['beats'], 'onset': int(idx)}
             timeline.set_beats(state['beats'])
             energy = beats.get('energy') if beats else None
             state['energy'] = energy if (energy and energy.get('sections')) else None
@@ -639,18 +647,27 @@ def build_page() -> None:
             """Cmd/Option-click on a beat tick marks that detected beat as the
             onset (bar 1). librosa's first detection isn't always the true
             downbeat — picking it re-phases the ruler's every-4th-beat estimate.
-            The choice is written into the analysis cache so reopening the
-            project restores it; a fresh analysis resets to beat 0."""
+            The choice is stored in the project file (``beat_onset``) so
+            reopening the project restores it, even after an audio edit forces
+            a fresh analysis."""
             beats = state.get('beats')
             if not beats:
                 return
             idx = int(e.args.get('index', 0))
             beats['onset'] = idx
             timeline.set_beats(beats)  # echo back so the prop stays in step
+            # Persist in two places: the analysis cache (fast path when nothing
+            # about the audio changed) and the project file itself, which is what
+            # actually survives re-analysis after an audio edit.
             base = active_folder()
-            if base is not None and save_beat_onset(base, idx):
-                ui.notify(f'Onset set to beat {idx + 1} of {len(beats["beats"])}.',
-                          type='positive')
+            if base is not None:
+                save_beat_onset(base, idx)
+            if is_open():
+                plan = load_plan()
+                plan.beat_onset = idx
+                save_plan(plan)
+            ui.notify(f'Onset set to beat {idx + 1} of {len(beats["beats"])}.',
+                      type='positive')
 
         # ------------------------------------------------------------------
         # State helpers

@@ -274,6 +274,12 @@ STRIP_CRF = "18"
 COMPOSITE_CRF = "20"
 PRESET = "fast"
 
+# Format marker mixed into the strip and composite content keys: bump it when
+# the pixel layout changes in a way the segment list doesn't capture (e.g. the
+# switch from letterboxed to full-height fitting), so caches rendered under the
+# old rules invalidate themselves instead of being served stale.
+_FIT_FORMAT = "full-height-1"
+
 # Process-wide locks keyed by output path. NiceGUI runs one page instance per
 # browser tab, so every open tab schedules its own composite renders — without
 # a shared lock two tabs could settle on the same key together and run ffmpeg
@@ -351,6 +357,25 @@ def _output_is_decodable(path: Path) -> bool:
 def _even(n: float) -> int:
     """Round down to an even integer ≥ 2 (yuv420p needs even dimensions)."""
     return max(2, int(n) - int(n) % 2)
+
+
+def _full_height_fit(size: tuple[int, int] | None, width: int, height: int) -> str:
+    """ffmpeg scale/crop/pad chain fitting a source of ``size`` into a
+    ``width``×``height`` box at *full height*, aspect ratio kept.
+
+    The source is scaled to exactly ``height`` tall; if that makes it wider than
+    the box it's centre-cropped to ``width`` (the overflow is trimmed at the
+    edges), otherwise it's padded with black at the sides — so the picture always
+    spans the full height of its cell. A source whose size couldn't be probed
+    falls back to letterboxing inside the box."""
+    if size is None:
+        return (f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2")
+    w0, h0 = size
+    scaled_w = _even(round(height * w0 / h0))
+    if scaled_w >= width:
+        return f"scale={scaled_w}:{height},crop={width}:{height}"
+    return f"scale={scaled_w}:{height},pad={width}:{height}:(ow-iw)/2:0"
 
 
 def slot_cell_size(width: int, height: int, n_slots: int) -> tuple[int, int]:
@@ -431,6 +456,7 @@ def composite_key(plan: RenderPlan | None) -> str | None:
     if not layout:
         return None
     material = {
+        "fit": _FIT_FORMAT,
         "slots": [
             {"track": s["track"], "mirror": s["mirror"],
              "segs": [[Path(seg.output_path).name if seg.output_path else None,
@@ -470,9 +496,10 @@ def _track_strip_key(track: Track) -> str:
     Deliberately excludes the project resolution and the slot-level mirror flag:
     strips normalize to their clips' own largest size, so changing those reuses
     the existing strips instead of re-rendering them."""
-    material = [[Path(s.output_path).name if s.output_path else None,
-                 round(s.duration_seconds, 3), bool(s.mirror)]
-                for s in track.segments]
+    material = {"fit": _FIT_FORMAT,
+                "segs": [[Path(s.output_path).name if s.output_path else None,
+                          round(s.duration_seconds, 3), bool(s.mirror)]
+                         for s in track.segments]}
     return hashlib.sha256(json.dumps(material).encode("utf-8")).hexdigest()[:16]
 
 
@@ -481,10 +508,15 @@ def render_track_strip(track: Track, out_path: Path) -> Path:
     segment's length.
 
     Every input is normalized the same way before concatenation (trim → reset
-    timestamps → fixed frame rate → letterbox to the largest size seen on this
-    track), because ffmpeg's concat filter needs uniform inputs — uploaded and
-    generated clips can differ in size, frame rate or length. Mirrored segments
-    get their hflip baked in here.
+    timestamps → fixed frame rate → full-height fit), because ffmpeg's concat
+    filter needs uniform inputs — uploaded and generated clips can differ in
+    size, frame rate or length. Mirrored segments get their hflip baked in here.
+
+    The full-height fit scales each clip to the strip's full height keeping its
+    aspect ratio: clips wider than the strip are centre-cropped to its width
+    (the overflow is trimmed at the edges), narrower ones are padded with black
+    at the sides — so every segment spans the strip top to bottom. Clips whose
+    size can't be probed fall back to letterboxing inside the strip.
 
     Segments without a clip (empty placeholders, failed or still-queued renders)
     contribute a black ``lavfi`` color source of the segment's own duration at
@@ -495,7 +527,7 @@ def render_track_strip(track: Track, out_path: Path) -> Path:
     clips = [s.output_path for s in track.segments]  # None entries render black
     durs = [round(s.duration_seconds, 3) for s in track.segments]
 
-    sizes = [probe_video_size(c) for c in clips if c]
+    sizes = [probe_video_size(c) if c else None for c in clips]
     known = [s for s in sizes if s is not None]
     width = _even(max(w for w, _ in known)) if known else 768
     height = _even(max(h for _, h in known)) if known else 448
@@ -510,8 +542,8 @@ def render_track_strip(track: Track, out_path: Path) -> Path:
         parts.append(
             f"[{i}:v]trim=duration={dur},setpts=PTS-STARTPTS,"
             f"fps={DEFAULT_FPS:g},"
-            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1{flip},format=yuv420p[v{i}]")
+            f"{_full_height_fit(sizes[i], width, height)},"
+            f"setsar=1{flip},format=yuv420p[v{i}]")
         labels.append(f"[v{i}]")
     parts.append("".join(labels) + f"concat=n={len(clips)}:v=1:a=0[out]")
 
@@ -541,8 +573,9 @@ def render_composite(plan: RenderPlan, base_dir: Path | None = None) -> Path:
 
     Two stages: per-track concat strips (fixed-name under renders/tracks/, so
     only tracks whose clips or durations changed are re-rendered), then one
-    assembly pass that scales each strip into its cell — letterboxed like the
-    live preview's ``object-fit: contain`` — flips mirror slots, freezes shorter
+    assembly pass that fits each strip into its cell at full height (aspect
+    ratio kept; wider strips centre-cropped, narrower ones padded at the sides) —
+    flips mirror slots, freezes shorter
     tracks onto their last frame (tpad) and stacks them side by side. Every
     artifact has a fixed filename and carries a .key sidecar recording the
     content it was rendered from, so re-renders overwrite in place instead of
@@ -593,14 +626,18 @@ def render_composite(plan: RenderPlan, base_dir: Path | None = None) -> Path:
                 strips[t_idx] = spath
 
         # Stage 2 — assembly. Probe each strip for its real length (trim rounding can
-        # drift a frame from the plan's arithmetic); pad every input to the longest
-        # with cloned last frames, matching the live preview's freeze-past-end.
+        # drift a frame from the plan's arithmetic) and size (the cell fit needs
+        # its aspect ratio); pad every input to the longest with cloned last
+        # frames, matching the live preview's freeze-past-end.
         durations = []
+        sizes = []
         for slot in layout:
-            d = probe_duration(strips[slot["track"]])
+            spath = strips[slot["track"]]
+            d = probe_duration(spath)
             if d is None:
                 d = sum(s.duration_seconds for s in plan.tracks[slot["track"]].segments)
             durations.append(d)
+            sizes.append(probe_video_size(spath))
         total = max(durations)
 
         cell_w, cell_h = slot_cell_size(plan.width, plan.height, len(layout))
@@ -610,9 +647,12 @@ def render_composite(plan: RenderPlan, base_dir: Path | None = None) -> Path:
             flip = ",hflip" if slot["mirror"] else ""
             pad_for = total - durations[i]
             tpad = f",tpad=stop_mode=clone:stop_duration={pad_for:.3f}" if pad_for > 1e-6 else ""
+            # Full-height fit into the cell (same rule as the strip stage): the
+            # strip spans the cell top to bottom, wider ones centre-cropped and
+            # narrower ones padded at the sides.
             parts.append(
-                f"[{i}:v]scale={cell_w}:{cell_h}:force_original_aspect_ratio=decrease,"
-                f"pad={cell_w}:{cell_h}:(ow-iw)/2:(oh-ih)/2,setsar=1{flip}{tpad}[s{i}]")
+                f"[{i}:v]{_full_height_fit(sizes[i], cell_w, cell_h)},"
+                f"setsar=1{flip}{tpad}[s{i}]")
             labels.append(f"[s{i}]")
         if len(layout) > 1:
             parts.append("".join(labels) + f"hstack=inputs={len(layout)}[out]")

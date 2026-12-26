@@ -170,8 +170,12 @@ export default {
     // New clip URLs start loading off-screen; finished frames repaint the blocks.
     segmentThumbs:  { handler() { this.syncThumbs(); this.draw(); }, deep: true, immediate: true },
     // New beats may carry a manually chosen onset index — adopt it (default 0)
-    // so the downbeat ticks re-phase from there.
-    beats:          { handler(v) { this.onsetIdx = (v && v.onset) || 0; this.draw(); } },
+    // so the downbeat ticks re-phase from there. immediate: on page refresh
+    // Python pushes the cached beats while the page is still being built, so
+    // they arrive as the prop's *initial* value — without this the watcher
+    // never fires and onsetIdx would stay 0 instead of the stored choice.
+    beats:          { handler(v) { this.onsetIdx = (v && v.onset) || 0; this.draw(); },
+                      immediate: true },
     energy:         { handler() { this.draw(); } },
     structure:      { handler() { this.draw(); } },
     selected:       { handler() { this.draw(); }, deep: true },

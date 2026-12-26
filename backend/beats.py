@@ -562,6 +562,9 @@ def save_beat_onset(base_dir: Path, onset_index: int) -> bool:
     user can pick it by Cmd-clicking a beat tick on the ruler. Stored as
     ``result['onset']`` inside ``renders/beats.json`` so reopening the project
     restores the choice; a fresh analysis writes no onset (back to index 0).
+    The app also stores the choice in the project file (``RenderPlan.beat_onset``),
+    which takes precedence — that's what survives cache invalidation when the
+    audio bed changes.
 
     Returns True when the cache was updated, False when there's nothing to
     update (missing/corrupt/stale-version cache, or an empty beat list)."""

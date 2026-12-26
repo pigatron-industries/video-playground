@@ -196,6 +196,22 @@ def test_cell_sizes() -> None:
     assert w % 2 == 0 and w * 3 <= 448 and h == 768
 
 
+def test_full_height_fit_rules() -> None:
+    # Every source spans the box's full height with its aspect ratio kept.
+    # Wider than the box → centre-cropped to the box width (overflow trimmed).
+    assert (render_mod._full_height_fit((1920, 1080), 448, 768)
+            == 'scale=1364:768,crop=448:768')
+    # Narrower than the box → black padding at the sides.
+    assert (render_mod._full_height_fit((540, 960), 448, 768)
+            == 'scale=432:768,pad=448:768:(ow-iw)/2:0')
+    # Exact fit → the crop is a no-op.
+    assert (render_mod._full_height_fit((768, 448), 768, 448)
+            == 'scale=768:448,crop=768:448')
+    # Unprobeable size → letterbox fallback inside the box.
+    assert ('force_original_aspect_ratio=decrease'
+            in render_mod._full_height_fit(None, 768, 448))
+
+
 # --- ffmpeg pipeline (mocked subprocess) --------------------------------------
 
 def _install_fake_ffmpeg(monkeypatch, calls: list[list[str]]) -> None:
@@ -259,8 +275,11 @@ def test_render_composite_strips_and_assembly(tmp_path: Path, monkeypatch) -> No
     assert _inputs_of(assembly) == [str(tracks_dir / 'track-1.mp4'), str(tracks_dir / 'track-0.mp4')]
 
     chains = _filter_chains(assembly[assembly.index('-filter_complex') + 1])
-    # Letterboxed cells — halves of the project frame for two tracks.
-    assert 'scale=384:448' in chains['0:v'] and 'scale=384:448' in chains['1:v']
+    # Full-height cells — halves of the project frame for two tracks. The strips
+    # probe as 768x448, so fitting them to the 384x448 cell scales to full
+    # height (768 wide) and centre-crops the overflow.
+    assert 'scale=768:448,crop=384:448' in chains['0:v']
+    assert 'scale=768:448,crop=384:448' in chains['1:v']
     # The shorter (left) track is frozen onto its last frame via tpad; the
     # longest one needs no padding.
     assert 'tpad=stop_mode=clone:stop_duration=3.000' in chains['0:v']
@@ -325,6 +344,23 @@ def test_clipless_segment_becomes_a_black_source_in_the_strip(tmp_path: Path, mo
     # (The parser also picks up the concat part's [v0] label — ignore it.)
     assert {'0:v', '1:v', '2:v'} <= set(chains)
     assert 'concat=n=3:v=1:a=0[out]' in fc
+
+
+def test_strip_fits_mixed_aspect_clips_to_full_height(tmp_path: Path, monkeypatch) -> None:
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls)
+    # A landscape clip and a portrait clip on one track.
+    monkeypatch.setattr(render_mod, 'probe_video_size',
+                        lambda p: (1920, 1080) if str(p).endswith('wide.mp4') else (1080, 1920))
+    plan = _plan([_seg(clip='wide'), _seg(clip='tall')])
+
+    render_mod.render_composite(plan, base_dir=tmp_path)
+    strip = calls[0]
+    chains = _filter_chains(strip[strip.index('-filter_complex') + 1])
+    # The strip box is the largest clip size seen (1920x1920); both segments
+    # span its full height — the wide one centre-cropped, the tall one padded.
+    assert 'scale=3412:1920,crop=1920:1920' in chains['0:v']
+    assert 'scale=1080:1920,pad=1920:1920:(ow-iw)/2:0' in chains['1:v']
 
 
 def test_render_composite_mirror_right_keeps_slot_flip(tmp_path: Path, monkeypatch) -> None:

@@ -140,6 +140,12 @@ class RenderPlan(BaseModel):
     # reopening a project restores the toggle. Older files without this key load
     # with snapping off (the pydantic default).
     snap_to_beats: bool = False
+    # Index (into the analyzed beat list) of the manually chosen onset beat —
+    # bar 1, set by Cmd/Option-clicking a tick on the ruler. Travels with the
+    # project file so it survives cache invalidation (the analysis cache in
+    # renders/beats.json is rebuilt whenever the audio bed changes). None means
+    # "use librosa's first detected beat" (index 0).
+    beat_onset: int | None = None
 
     @model_validator(mode='before')
     @classmethod
