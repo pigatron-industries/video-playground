@@ -12,7 +12,8 @@
 // beat from it; Cmd/Option-click a tick to set it, see 'beatonset' below); energy carries
 // {sections:[{start,end,level}]} for the loudness strip under the ruler;
 // structure carries {boundaries:[t,...]} for the dashed section-change lines. selected is
-// {track, id} or null. cursor is the playhead
+// {track, id} or null — clicks highlight optimistically (localSelected) and the prop echo
+// confirms or corrects it; Python-initiated changes (keyboard nav, stale ids) arrive here. cursor is the playhead
 // time in seconds (or null to hide it) — dragging the ruler band moves it
 // locally and emits 'seek' (throttled while dragging, always on release).
 // Events out: 'select' ({track, id}), 'resize' ({track, id, duration}),
@@ -145,6 +146,11 @@ export default {
       // prop's ``onset`` field when Python pushes new beats. The downbeat ticks
       // count every 4th beat from here; Cmd/Option-click a tick sets it.
       onsetIdx: 0,
+      // Optimistic selection: set locally on click so the highlight appears
+      // immediately, without waiting for the server echo of 'select'. Kept in
+      // step with the ``selected`` prop by its watcher — the echo confirms (or
+      // corrects, e.g. a stale id) whatever was assumed here.
+      localSelected: null,
     };
   },
 
@@ -178,7 +184,11 @@ export default {
                       immediate: true },
     energy:         { handler() { this.draw(); } },
     structure:      { handler() { this.draw(); } },
-    selected:       { handler() { this.draw(); }, deep: true },
+    // The server echo of a selection (or any Python-initiated change, e.g.
+    // keyboard navigation) is authoritative: adopt it into the optimistic local
+    // copy so clicks feel instant while pushes still win.
+    selected:       { handler(v) { this.localSelected = v ? { track: v.track, id: v.id } : null; this.draw(); },
+                      deep: true, immediate: true },
     cursor(v) {
       // A prop push far from the locally-scrubbed time takes over (playhead
       // follow during playback, selection jumps); anything close is just the
@@ -540,7 +550,7 @@ export default {
       const canvas = this.$refs.canvas;
       ctx.font = '10px -apple-system, sans-serif';
 
-      const sel = this.selected || {};
+      const sel = this.localSelected || {};
       const isSelTrack = sel.track === tIdx;
 
       // Faint tint marks the selected track's whole row.
@@ -1404,6 +1414,14 @@ export default {
       const seg = this.findSegAt(x, y);
       // Clicking a segment selects it (and its track); clicking anywhere else in
       // the row — empty space or the gutter label — selects just that track.
+      // Highlight optimistically so feedback is instant; the 'select' event's
+      // server echo confirms (or corrects) it via the ``selected`` watcher.
+      const next = { track: row.tIdx, id: seg ? seg.id : null };
+      if (!this.localSelected || this.localSelected.track !== next.track
+          || this.localSelected.id !== next.id) {
+        this.localSelected = next;
+        this.draw();
+      }
       this.emitSelect(row.tIdx, seg ? seg.id : null);
     },
   },
