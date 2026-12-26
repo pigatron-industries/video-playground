@@ -77,10 +77,16 @@ def test_mirrored_right_track_is_ignored_for_readiness() -> None:
     assert render_mod.composite_layout(plan) is not None
 
 
-def test_unrendered_segment_blocks_composite() -> None:
+def test_clipless_segment_renders_black_instead_of_blocking() -> None:
+    # A segment without a clip (empty placeholder, queued or failed render) no
+    # longer holds the whole composite back on live slots — it renders as black
+    # for its duration in the track strip.
     plan = _plan([_seg(clip='m'), _seg(status='queued', clip=None)])
-    assert render_mod.composite_layout(plan) is None
-    assert render_mod.composite_key(plan) is None
+    assert render_mod.composite_layout(plan) == [{'track': 0, 'mirror': False}]
+    assert render_mod.composite_key(plan) is not None
+
+    empty = _plan([_seg(clip='m'), _seg(seconds=1.5, status='empty', clip=None)])
+    assert render_mod.composite_layout(empty) == [{'track': 0, 'mirror': False}]
 
 
 def test_empty_track_blocks_composite() -> None:
@@ -132,6 +138,25 @@ def test_key_changes_with_segment_order() -> None:
     ab = _plan([_seg(clip='a'), _seg(clip='b')])
     ba = _plan([_seg(clip='b'), _seg(clip='a')])
     assert render_mod.composite_key(ab) != render_mod.composite_key(ba)
+
+
+def test_key_tracks_clipless_segments() -> None:
+    # A clip-less segment contributes null in place of a clip name (it renders
+    # as black); assigning it a clip or resizing the gap must change the key so
+    # the composite re-renders.
+    plan = _plan([_seg(clip='a'), _seg(status='empty', clip=None)])
+    k0 = render_mod.composite_key(plan)
+
+    filled = _plan([_seg(clip='a'), _seg(clip='b')])
+    assert render_mod.composite_key(filled) != k0          # black → real picture
+
+    longer = _plan([_seg(clip='a'), _seg(seconds=3.0, status='empty', clip=None)])
+    assert render_mod.composite_key(longer) != k0          # resized black gap
+
+    # The strip key distinguishes them too (the flip/duration rules aside).
+    track = Track(segments=[_seg(clip='a'), _seg(status='empty', clip=None)])
+    filled_track = Track(segments=[_seg(clip='a'), _seg(clip='b')])
+    assert render_mod._track_strip_key(track) != render_mod._track_strip_key(filled_track)
 
 
 def test_strip_key_ignores_resolution_and_mirror() -> None:
@@ -276,6 +301,32 @@ def test_render_composite_bakes_segment_mirror_into_strip(tmp_path: Path, monkey
     assert 'hflip' not in chains['1:v']
 
 
+def test_clipless_segment_becomes_a_black_source_in_the_strip(tmp_path: Path, monkeypatch) -> None:
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls)
+    plan = _plan([_seg(clip='a'), _seg(seconds=1.5, status='empty', clip=None),
+                  _seg(clip='b')])
+
+    render_mod.render_composite(plan, base_dir=tmp_path)
+    strip = calls[0]
+    inputs = _inputs_of(strip)
+    # Inputs stay in segment order: the middle (clip-less) slot is a lavfi color
+    # source of that duration at the strip's own size and frame rate.
+    assert len(inputs) == 3
+    assert inputs[0].endswith('a.mp4')
+    assert 'color=c=black' in inputs[1] and 'd=1.500' in inputs[1]
+    assert 's=768x448' in inputs[1] and 'r=24' in inputs[1]
+    assert inputs[2].endswith('b.mp4')
+
+    fc = strip[strip.index('-filter_complex') + 1]
+    # Every segment keeps its own filter chain and concat slot — the black gap
+    # doesn't freeze-frame the previous clip over it.
+    chains = _filter_chains(fc)
+    # (The parser also picks up the concat part's [v0] label — ignore it.)
+    assert {'0:v', '1:v', '2:v'} <= set(chains)
+    assert 'concat=n=3:v=1:a=0[out]' in fc
+
+
 def test_render_composite_mirror_right_keeps_slot_flip(tmp_path: Path, monkeypatch) -> None:
     # A mirrored segment inside a mirror-right project: the strip bakes one flip
     # and assembly adds the slot's — two flips cancel on the right while the
@@ -368,10 +419,11 @@ def test_audio_bed_uses_a_fixed_name(tmp_path: Path, monkeypatch) -> None:
     assert (tmp_path / 'renders' / 'audio.key').read_text() == render_mod._audio_strip_key(items)
 
 
-def test_render_composite_requires_ready_plan(tmp_path: Path) -> None:
+def test_render_composite_requires_visible_segments(tmp_path: Path) -> None:
+    # Only a plan whose visible video tracks are all empty has nothing to
+    # composite — clip-less segments render as black instead.
     with pytest.raises(ValueError):
-        render_mod.render_composite(
-            _plan([_seg(status='empty', clip=None)]), base_dir=tmp_path)
+        render_mod.render_composite(_plan(), base_dir=tmp_path)
 
 
 # --- corrupt-output resilience -------------------------------------------------

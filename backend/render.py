@@ -258,7 +258,8 @@ def _mux_audio_bed(video_path: Path, audio_items: list[tuple[str, float]]) -> No
 # directly in the browser. This is the pre-rendered version of the same thing:
 # per-track concat strips assembled by one ffmpeg pass into side-by-side cells —
 # thirds for three tracks, halves for two, full frame for one — with mirror-right
-# slots flipped and shorter tracks frozen onto their last frame. Every artifact
+# slots flipped, shorter tracks frozen onto their last frame and clip-less
+# segments rendered as black. Every artifact
 # has a fixed filename (composite.mp4, tracks/track-<n>.mp4) so re-renders
 # overwrite in place instead of piling up orphans; a small .key sidecar beside
 # each records the content key it was rendered from, and that — not the name —
@@ -369,19 +370,22 @@ def composite_layout(plan: RenderPlan | None) -> list[dict] | None:
     isn't renderable yet.
 
     Mirrors the live compositor's slot order ([Left, Main, Right], with a
-    flipped copy of Left replacing Right while mirror-right is on), but only
-    reports a layout when *every* visible video track has segments and all of
-    them are done with clips — a partially rendered plan keeps using the live
-    preview. The audio track never gets a slot (it contributes sound, not
-    picture). Each entry is {'track': plan track index, 'mirror': bool}; a
+    flipped copy of Left replacing Right while mirror-right is on), and reports
+    a layout as soon as every visible video track has at least one segment.
+    Segments without a clip (empty placeholders, failed or still-queued renders)
+    don't block the composite — they render as black for their duration in the
+    track strip, so the timeline keeps its shape and re-renders automatically
+    once a clip lands. The audio track never gets a slot (it contributes sound,
+    not picture). Each entry is {'track': plan track index, 'mirror': bool}; a
     mirror slot reuses its source track's strip (flipped during assembly
     instead)."""
     if not plan or not plan.video_tracks:
         return None
 
     def ready(track: Track | None) -> bool:
-        return (track is not None and bool(track.segments)
-                and all(s.status == "done" and s.output_path for s in track.segments))
+        # Only an empty track has nothing to composite; clip-less segments are
+        # filled with black at strip-render time.
+        return track is not None and bool(track.segments)
 
     vt = plan.video_tracks  # kind='video' rows only, in plan order
     mirror = len(vt) > 1 and bool(vt[1].mirror_right)
@@ -419,17 +423,18 @@ def composite_key(plan: RenderPlan | None) -> str | None:
 
     Built from what actually changes the rendered pixels: each visible slot's
     source track (clip file names — clips are content-addressed, so a name is a
-    content identity — plus trimmed durations and per-segment mirror flags),
-    the slot mirror flag and the project resolution. Returns None when the plan
-    isn't renderable yet (see :func:`composite_layout`)."""
+    content identity — plus trimmed durations and per-segment mirror flags;
+    clip-less segments contribute ``null`` in place of a name since they render
+    as black), the slot mirror flag and the project resolution. Returns None
+    when the plan isn't renderable yet (see :func:`composite_layout`)."""
     layout = composite_layout(plan)
     if not layout:
         return None
     material = {
         "slots": [
             {"track": s["track"], "mirror": s["mirror"],
-             "segs": [[Path(seg.output_path).name, round(seg.duration_seconds, 3),
-                       bool(seg.mirror)]
+             "segs": [[Path(seg.output_path).name if seg.output_path else None,
+                       round(seg.duration_seconds, 3), bool(seg.mirror)]
                       for seg in plan.tracks[s["track"]].segments]}
             for s in layout
         ],
@@ -458,12 +463,15 @@ def composite_is_fresh(key: str, base_dir: Path | None = None) -> bool:
 
 def _track_strip_key(track: Track) -> str:
     """Content key for one track's concat strip — clip identities, durations and
-    per-segment mirror flags (the flip is baked into the strip itself).
+    per-segment mirror flags (the flip is baked into the strip itself); a
+    clip-less segment contributes ``null`` in place of a name (it renders as
+    black).
 
     Deliberately excludes the project resolution and the slot-level mirror flag:
     strips normalize to their clips' own largest size, so changing those reuses
     the existing strips instead of re-rendering them."""
-    material = [[Path(s.output_path).name, round(s.duration_seconds, 3), bool(s.mirror)]
+    material = [[Path(s.output_path).name if s.output_path else None,
+                 round(s.duration_seconds, 3), bool(s.mirror)]
                 for s in track.segments]
     return hashlib.sha256(json.dumps(material).encode("utf-8")).hexdigest()[:16]
 
@@ -476,11 +484,18 @@ def render_track_strip(track: Track, out_path: Path) -> Path:
     timestamps → fixed frame rate → letterbox to the largest size seen on this
     track), because ffmpeg's concat filter needs uniform inputs — uploaded and
     generated clips can differ in size, frame rate or length. Mirrored segments
-    get their hflip baked in here."""
-    clips = [s.output_path for s in track.segments]
+    get their hflip baked in here.
+
+    Segments without a clip (empty placeholders, failed or still-queued renders)
+    contribute a black ``lavfi`` color source of the segment's own duration at
+    its position in the concat — so the strip keeps the timeline's shape with a
+    black gap instead of freezing the previous clip over it or dropping the
+    slot. When a clip is assigned later the track's key changes and the strip
+    re-renders with real picture."""
+    clips = [s.output_path for s in track.segments]  # None entries render black
     durs = [round(s.duration_seconds, 3) for s in track.segments]
 
-    sizes = [probe_video_size(c) for c in clips]
+    sizes = [probe_video_size(c) for c in clips if c]
     known = [s for s in sizes if s is not None]
     width = _even(max(w for w, _ in known)) if known else 768
     height = _even(max(h for _, h in known)) if known else 448
@@ -501,8 +516,15 @@ def render_track_strip(track: Track, out_path: Path) -> Path:
     parts.append("".join(labels) + f"concat=n={len(clips)}:v=1:a=0[out]")
 
     args = ["ffmpeg", "-y"]
-    for clip in clips:
-        args += ["-i", str(clip)]
+    # Inputs stay in segment order so the [i:v] filter chains line up; a
+    # clip-less segment's black source is generated at the strip's own size and
+    # frame rate, making its normalization chain a harmless no-op.
+    for seg, dur in zip(track.segments, durs):
+        if seg.output_path:
+            args += ["-i", str(seg.output_path)]
+        else:
+            args += ["-f", "lavfi", "-i",
+                     f"color=c=black:s={width}x{height}:r={DEFAULT_FPS:g}:d={dur:.3f}"]
     args += ["-filter_complex", ";".join(parts), "-map", "[out]",
              "-c:v", "libx264", "-crf", STRIP_CRF, "-preset", PRESET, "-an"]
     _run_ffmpeg_to(args, out_path)
@@ -537,7 +559,7 @@ def render_composite(plan: RenderPlan, base_dir: Path | None = None) -> Path:
     layout = composite_layout(plan)
     key = composite_key(plan)
     if layout is None or key is None:
-        raise ValueError("plan is not ready for compositing (segments without clips?)")
+        raise ValueError("plan has no visible video segments to composite")
 
     root = project_dir() if base_dir is None else base_dir
     out_path = composite_path(root)
