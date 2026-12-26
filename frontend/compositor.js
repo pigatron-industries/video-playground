@@ -9,7 +9,10 @@
 // the hidden <audio> element; cursor is an external
 // seek target {t, seq} — seq makes every push distinct so re-seeking to the
 // same time still lands. Events out: 'tick' ({t}) while playing, so app.py can
-// drive the timeline playhead.
+// drive the timeline playhead. The widget also broadcasts its clock locally on
+// window ('vp-playhead', detail {t}) on every change — playback frames, seeks,
+// boundary swaps — so timeline.js can follow at 60 fps without a server round
+// trip; the 'tick' event remains the authoritative (throttled) sync path.
 //
 // Tracks run concurrently from t=0 within their own row, so one global time
 // maps directly onto every slot: find the segment whose span contains t and
@@ -139,7 +142,7 @@ export default {
         this._slotsJson = next;
         // Content can shrink under the playhead (deletes, shorter segments):
         // pull it back so the preview doesn't sit past the end.
-        if (this.t > this.maxEnd) this.t = this.maxEnd;
+        if (this.t > this.maxEnd) { this.t = this.maxEnd; this.broadcastTime(); }
         // Watchers run *before* the re-render, so the video elements for a new
         // slot count don't exist yet — apply once the DOM has caught up.
         this.$nextTick(() => this.applyAll(true));
@@ -159,6 +162,7 @@ export default {
       const t = Math.max(0, Math.min(Number(v.t) || 0, this.maxEnd));
       if (Math.abs(t - this.t) < 0.01 && !this.playing) return;  // already there
       this.t = t;
+      this.broadcastTime();  // timeline follows the seek immediately
       this.$nextTick(() => this.applyAll(true));  // see the slots watcher note
       this.refreshTimeText();
     },
@@ -167,6 +171,26 @@ export default {
   mounted() {
     this.applyAll(true);
     this.refreshTimeText();
+    // TEMP DEBUG — report main-thread blocks >50ms (what starves rAF).
+    try {
+      new PerformanceObserver((list) => {
+        for (const entry of list.getEntries()) {
+          console.log(`[longtask] ${entry.duration.toFixed(0)}ms at t=${this.t.toFixed(2)}s`);
+        }
+      }).observe({ entryTypes: ['longtask'] });
+    } catch (_) { /* not supported */ }
+    // TEMP DEBUG — bare rAF chain doing nothing but counting: the page's raw
+    // frame rate, independent of anything in _frame.
+    this._dbgBareN = 0;
+    const bare = () => { this._dbgBareN++; requestAnimationFrame(bare); };
+    requestAnimationFrame(bare);
+    // TEMP DEBUG — hide the whole compositor widget (videos + toolbar) live:
+    window.__vpComp = {
+      hideAll: () => { this.$el.style.setProperty('display', 'none', 'important'); },
+      showAll: () => { this.$el.style.removeProperty('display'); },
+      hideVideos: () => { for (const v of this.$refs.videos || []) v.style.visibility = 'hidden'; },
+      showVideos: () => { for (const v of this.$refs.videos || []) v.style.visibility = ''; },
+    };
   },
 
   beforeUnmount() {
@@ -365,16 +389,29 @@ export default {
     },
 
     // ---- playback ----------------------------------------------------------
+    // Broadcast the global clock locally so timeline.js can follow at frame
+    // rate without waiting for the throttled 'tick' → Python → prop round trip.
+    broadcastTime() {
+      window.dispatchEvent(new CustomEvent('vp-playhead', { detail: { t: this.t } }));
+    },
+
     togglePlay() {
       if (this.playing) { this.stopPlayback(true); return; }
       if (!this.maxEnd) return;  // nothing to play
       if (this.t >= this.maxEnd - 1e-6) {  // finished earlier — replay from the top
         this.t = 0;
+        this.broadcastTime();
         this.applyAll(true);
       }
       this.playing = true;
       this._lastFrame = performance.now();
       this._lastTick = 0;
+      console.log('[compositor] playback started');  // TEMP DEBUG
+      // TEMP DEBUG — independent timer probe: fires even when paint is slow,
+      // so timerN/s vs fps separates main-thread starvation from paint-bound.
+      this._dbgTimerN = 0;
+      clearInterval(this._dbgTimer);
+      this._dbgTimer = setInterval(() => { this._dbgTimerN++; }, 16);
       // Start/resume every slot's element now rather than waiting for the first
       // animation frame (applyAll plays anything that should be running).
       this.applyAll(false);
@@ -386,6 +423,9 @@ export default {
       const dt = (now - this._lastFrame) / 1000;
       this._lastFrame = now;
       this.t += dt;
+      // TEMP DEBUG — playback frame rate + per-frame applyAll cost, once/sec.
+      this._dbgN = (this._dbgN || 0) + 1;
+      if (!this._dbgAt) this._dbgAt = now;
       if (this.t >= this.maxEnd) {
         if (this.loop) {
           this.t = 0;
@@ -398,7 +438,16 @@ export default {
       }
       // Elements play natively; this only swaps src at segment boundaries,
       // corrects elements that drifted past SEEK_EPS, and resumes paused ones.
+      const t0 = performance.now();  // TEMP DEBUG
       this.applyAll(false);
+      this._dbgApply = (this._dbgApply || 0) + (performance.now() - t0);  // TEMP DEBUG
+      // The timeline playhead follows this clock locally every frame — no
+      // server round trip (the throttled 'tick' below stays the sync path).
+      this.broadcastTime();
+      if (now - this._dbgAt >= 1000) {  // TEMP DEBUG — once-per-second report
+        console.log(`[compositor] ${this._dbgN} fps, bare=${this._dbgBareN}/s, timer=${this._dbgTimerN}/s, applyAll=${this._dbgApply.toFixed(1)}ms/s, t=${this.t.toFixed(2)}s`);
+        this._dbgN = 0; this._dbgAt = now; this._dbgApply = 0; this._dbgTimerN = 0; this._dbgBareN = 0;
+      }
       if (now - (this._lastText || 0) > TIME_TEXT_MS) {
         this.refreshTimeText();
         this._lastText = now;
@@ -413,11 +462,13 @@ export default {
     stopPlayback(emitFinal) {
       const wasPlaying = this.playing;
       this.playing = false;
+      clearInterval(this._dbgTimer);  // TEMP DEBUG
       if (this._raf) cancelAnimationFrame(this._raf);
       for (const v of this.$refs.videos || []) v.pause();
       const a = this.$refs.audio;
       if (a) a.pause();
       this.refreshTimeText();
+      this.broadcastTime();  // settle the timeline playhead on the final position
       if (emitFinal && wasPlaying) this.$emit('tick', { t: round3(this.t) });
     },
 

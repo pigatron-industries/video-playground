@@ -77,9 +77,21 @@ export default {
          style="width:100%;height:100%;overflow-x:auto;overflow-y:hidden;
                 display:flex;align-items:center;background:#1a1a1e;box-sizing:border-box"
          @dragover.capture="onDragOver" @dragleave.capture="onDragLeave" @drop.capture="onDrop">
-      <canvas ref="canvas"
-              style="display:block;flex-shrink:0;cursor:default"
-              @mousedown="onDown" @mousemove="onMove" @click="onClick"></canvas>
+      <div ref="stage" style="position:relative;flex-shrink:0;line-height:0">
+        <canvas ref="canvas"
+                style="display:block;cursor:default"
+                @mousedown="onDown" @mousemove="onMove" @click="onClick"></canvas>
+        <!-- The playhead rides on a thin DOM layer moved by transform instead of
+             being drawn into the canvas: during playback the (potentially very
+             wide) canvas is never touched, so each frame costs one compositor
+             layer move rather than re-uploading the whole canvas texture. -->
+        <div ref="playheadEl"
+             style="position:absolute;left:0;top:0;width:11px;pointer-events:none;visibility:hidden;will-change:transform">
+          <div ref="phLine" style="position:absolute;left:4.5px;top:6px;width:2px;background:#4dd0e1"></div>
+          <div style="position:absolute;left:1px;top:23.5px;width:9px;height:9px;
+                      border-radius:50%;background:#4dd0e1"></div>
+        </div>
+      </div>
     </div>
   `,
 
@@ -151,6 +163,11 @@ export default {
       // step with the ``selected`` prop by its watcher — the echo confirms (or
       // corrects, e.g. a stale id) whatever was assumed here.
       localSelected: null,
+      // Locally-broadcast playhead time from compositor.js ('vp-playhead'):
+      // follows playback at frame rate instead of waiting for the throttled
+      // tick → Python → cursor-prop round trip. Cleared when a prop push lands
+      // far enough away to be a real move (see the ``cursor`` watcher).
+      localCursor: null,
     };
   },
 
@@ -171,30 +188,43 @@ export default {
       immediate: true,
       deep: true,
     },
-    segmentStatus:  { handler() { this.draw(); }, deep: true },
-    segmentPrompts: { handler() { this.draw(); }, deep: true },
+    segmentStatus:  { handler() { this.invalidate(); }, deep: true },
+    segmentPrompts: { handler() { this.invalidate(); }, deep: true },
     // New clip URLs start loading off-screen; finished frames repaint the blocks.
-    segmentThumbs:  { handler() { this.syncThumbs(); this.draw(); }, deep: true, immediate: true },
+    segmentThumbs:  { handler() { this.syncThumbs(); this.invalidate(); }, deep: true, immediate: true },
     // New beats may carry a manually chosen onset index — adopt it (default 0)
     // so the downbeat ticks re-phase from there. immediate: on page refresh
     // Python pushes the cached beats while the page is still being built, so
     // they arrive as the prop's *initial* value — without this the watcher
     // never fires and onsetIdx would stay 0 instead of the stored choice.
-    beats:          { handler(v) { this.onsetIdx = (v && v.onset) || 0; this.draw(); },
+    beats:          { handler(v) { this.onsetIdx = (v && v.onset) || 0; this.invalidate(); },
                       immediate: true },
-    energy:         { handler() { this.draw(); } },
-    structure:      { handler() { this.draw(); } },
+    energy:         { handler() { this.invalidate(); } },
+    structure:      { handler() { this.invalidate(); } },
     // The server echo of a selection (or any Python-initiated change, e.g.
     // keyboard navigation) is authoritative: adopt it into the optimistic local
     // copy so clicks feel instant while pushes still win.
-    selected:       { handler(v) { this.localSelected = v ? { track: v.track, id: v.id } : null; this.draw(); },
+    selected:       { handler(v) { this.localSelected = v ? { track: v.track, id: v.id } : null; this.invalidate(); },
                       deep: true, immediate: true },
     cursor(v) {
+      console.log(`[timeline] cursor prop push: ${v}`);  // TEMP DEBUG
       // A prop push far from the locally-scrubbed time takes over (playhead
       // follow during playback, selection jumps); anything close is just the
       // echo of our own seek — keep the local value until it converges.
       if (this.scrubT != null && v != null && Math.abs(v - this.scrubT) >= 0.15) {
         this.scrubT = null;
+      }
+      // Same idea for the compositor's locally-broadcast clock: while it is
+      // broadcasting (playback, seeks) that value wins and close echoes are
+      // ignored; a push far from it — with no recent broadcast to vouch for the
+      // local one — is a real move (segment select, keyboard nav) and takes over.
+      if (this.localCursor != null && v != null) {
+        const fresh = performance.now() - (this._lastPlayheadAt || 0) < 300;
+        if (!fresh && Math.abs(v - this.localCursor) >= 0.75) {
+          this.localCursor = null;
+        }
+      } else if (v == null) {
+        this.localCursor = null;  // playhead explicitly hidden
       }
       this.draw();
     },
@@ -202,9 +232,11 @@ export default {
 
   computed: {
     // The playhead time to draw: the locally-scrubbed value while dragging,
-    // otherwise whatever Python pushed. Null hides the playhead entirely.
+    // otherwise the compositor's locally-broadcast clock (frame-rate playback
+    // follow), otherwise whatever Python pushed. Null hides the playhead.
     effCursor() {
       if (this.scrubT != null) return this.scrubT;
+      if (this.localCursor != null) return this.localCursor;
       return this.cursor != null ? this.cursor : null;
     },
   },
@@ -218,7 +250,7 @@ export default {
     this._onDragEnd = () => {
       if (this.clipDrop || this.appendDropTrack != null || this.fileInsert) {
         this.clipDrop = null; this.fileDropCount = 1;
-        this.appendDropTrack = null; this.fileInsert = null; this.draw();
+        this.appendDropTrack = null; this.fileInsert = null; this.invalidate();
       }
     };
     document.addEventListener('dragend', this._onDragEnd, true);
@@ -233,11 +265,49 @@ export default {
     document.addEventListener('drop', this._onDocDrop, true);
     this._ro = new ResizeObserver(() => this.resize());
     this._ro.observe(this.$refs.wrap);
+    // The compositor broadcasts its clock on window while it plays/seeks —
+    // follow it locally at frame rate (compositor.js broadcastTime). A ruler
+    // scrub owns the playhead, so broadcasts are ignored mid-scrub.
+    this._onPlayhead = (e) => {
+      if (this.scrubbing) return;
+      const t = e.detail && e.detail.t;
+      if (t == null) return;
+      // TEMP DEBUG — broadcast arrival rate, once/sec.
+      const now = performance.now();
+      this._dbgN = (this._dbgN || 0) + 1;
+      if (!this._dbgAt) this._dbgAt = now;
+      if (now - this._dbgAt >= 1000) {
+        console.log(`[timeline] ${this._dbgN} vp-playhead events/sec, t=${t.toFixed(2)}s`);
+        this._dbgN = 0; this._dbgAt = now;
+      }
+      try {
+        this.localCursor = t;
+        this._lastPlayheadAt = now;
+        this.draw();  // composite only — the cached static layer is untouched
+      } catch (err) {
+        console.error('[timeline] playhead draw failed:', err);  // TEMP DEBUG
+      }
+    };
+    window.addEventListener('vp-playhead', this._onPlayhead);
+    console.log('[timeline] mounted, vp-playhead listener attached');  // TEMP DEBUG
+    // TEMP DEBUG — A/B test the frame-rate cap live during playback:
+    //   __vpAB.hideAll()      → hide the whole timeline widget (canvas + overlay)
+    //   __vpAB.showAll()      → put it back
+    //   __vpAB.hideCanvas()   → keep layout, hide only the big canvas
+    //   __vpAB.showCanvas()
+    // !important so Vue's style-attribute patches on re-render can't wipe it.
+    window.__vpAB = {
+      hideAll: () => { this.$el.style.setProperty('display', 'none', 'important'); },
+      showAll: () => { this.$el.style.removeProperty('display'); },
+      hideCanvas: () => { this.$refs.canvas.style.visibility = 'hidden'; },
+      showCanvas: () => { this.$refs.canvas.style.visibility = ''; },
+    };
     this.resize();
   },
 
   beforeUnmount() {
     window.removeEventListener('mouseup', this.onUp);
+    window.removeEventListener('vp-playhead', this._onPlayhead);
     document.removeEventListener('dragend', this._onDragEnd, true);
     document.removeEventListener('dragover', this._onDocDragOver, true);
     document.removeEventListener('drop', this._onDocDrop, true);
@@ -322,7 +392,26 @@ export default {
       // Height fits the visible rows plus a bottom margin (mirrored by
       // timeline.timeline_height on the Python side).
       c.height = rows.length ? rows[rows.length - 1].top + SEG_H + 40 : SEG_TOP;
-      this.draw();
+      // The playhead overlay's line spans from just under the ruler down past
+      // the last row (same geometry the canvas version used).
+      const phLine = this.$refs.phLine;
+      if (phLine) {
+        const bottom = rows.length ? rows[rows.length - 1].top + SEG_H : RULER_Y;
+        phLine.style.height = Math.max(0, bottom + 8 - 6) + 'px';
+      }
+      this.invalidate();  // canvas resized — the cached layer must be re-rendered
+      // TEMP DEBUG — surface size vs GPU texture limit: a canvas wider than
+      // MAX_TEXTURE_SIZE falls back to software compositing, which can cap
+      // the whole page's frame rate.
+      if (!this._dbgSizeLogged) {
+        this._dbgSizeLogged = true;
+        let maxTex = '?';
+        try {
+          const gl = document.createElement('canvas').getContext('webgl');
+          if (gl) maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+        } catch (_) { /* no webgl */ }
+        console.log(`[timeline] canvas ${c.width}x${c.height}, GPU MAX_TEXTURE_SIZE=${maxTex}`);
+      }
     },
 
     // The right edge of a segment within EDGE_TOL of x (inside that row's band).
@@ -350,8 +439,7 @@ export default {
     },
 
     // ---- drawing ----------------------------------------------------------
-    roundRect(x, y, w, h, r) {
-      const ctx = this.ctx;
+    roundRect(ctx, x, y, w, h, r) {
       r = Math.min(r, w / 2, h / 2);
       ctx.beginPath();
       ctx.moveTo(x + r, y);
@@ -366,7 +454,45 @@ export default {
       const ctx = this.ctx;
       const canvas = this.$refs.canvas;
       if (!ctx || !canvas) return;
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      // Everything except the playhead (ruler, beats, energy strip, track rows,
+      // structure lines, drag highlights) is cached in an off-screen canvas and
+      // only re-rendered when something it depends on changes (invalidate()).
+      // The playhead lives on a DOM overlay (see updatePlayhead), so playback
+      // follow never touches this canvas at all — no per-frame texture upload.
+      if (!this._bg || this._bg.width !== canvas.width || this._bg.height !== canvas.height) {
+        this._bg = document.createElement('canvas');
+        this._bg.width = canvas.width;
+        this._bg.height = canvas.height;
+        this._bgDirty = true;
+      }
+      if (this._bgDirty) {
+        const bctx = this._bg.getContext('2d');
+        bctx.clearRect(0, 0, this._bg.width, this._bg.height);
+        this.renderStatic(bctx);
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(this._bg, 0, 0);
+        this._bgDirty = false;
+      }
+      this.updatePlayhead();
+    },
+
+    // Position the playhead overlay at the current time (null hides it). A
+    // transform move — compositor-only, no main-thread paint, no canvas work.
+    updatePlayhead() {
+      const ph = this.$refs.playheadEl;
+      if (!ph) return;
+      const t = this.effCursor;
+      if (t == null) { ph.style.visibility = 'hidden'; return; }
+      ph.style.visibility = 'visible';
+      ph.style.transform = `translateX(${this.timeToX(t) - 5.5}px)`;
+    },
+
+    // Mark the cached static layer stale and repaint — every change to tracks,
+    // statuses, beats, selection or drag highlights goes through here.
+    invalidate() { this._bgDirty = true; this.draw(); },
+
+    renderStatic(ctx) {
+      const canvas = this.$refs.canvas;
 
       // Ruler: baseline + a tick and label every 5s.
       const rulerEnd = Math.max(MIN_VISIBLE, this.maxTotal() + TAIL_PAD);
@@ -472,7 +598,7 @@ export default {
       }
 
       for (const row of this.visRows()) {
-        this.drawTrackRow(row.tIdx, row.top);
+        this.drawTrackRow(ctx, row.tIdx, row.top);
       }
 
       // Structural section boundaries: thin dashed verticals across all rows at
@@ -502,7 +628,6 @@ export default {
         const segs = this.layoutOf(this.resizeTrack);
         const s = segs.find(seg => seg.id === this.resizeId);
         if (s && this.nearestBeat(s.end) != null) {
-          const ctx2 = this.ctx;
           const rows = this.visRows();
           const row = rows.find(r => r.tIdx === this.resizeTrack);
           if (row) {
@@ -519,34 +644,10 @@ export default {
           }
         }
       }
-
-      this.drawPlayhead();
     },
 
     // Vertical playhead line across all rows + a knob on the ruler baseline.
-    drawPlayhead() {
-      const t = this.effCursor;
-      if (t == null) return;
-      const ctx = this.ctx;
-      const rows = this.visRows();
-      const bottom = rows.length ? rows[rows.length - 1].top + SEG_H : RULER_Y;
-      const x = this.timeToX(t);
-      ctx.save();
-      ctx.strokeStyle = '#4dd0e1';
-      ctx.fillStyle = '#4dd0e1';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(x, 6);
-      ctx.lineTo(x, bottom + 8);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(x, RULER_Y, 4.5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-    },
-
-    drawTrackRow(tIdx, top) {
-      const ctx = this.ctx;
+    drawTrackRow(ctx, tIdx, top) {
       const canvas = this.$refs.canvas;
       ctx.font = '10px -apple-system, sans-serif';
 
@@ -610,7 +711,7 @@ export default {
           ctx.globalAlpha = 0.35;
           ctx.setLineDash([5, 4]);
         }
-        this.roundRect(x1, top, w, SEG_H, 6);
+        this.roundRect(ctx, x1, top, w, SEG_H, 6);
         ctx.fillStyle = colors.fill;
         ctx.fill();
 
@@ -623,16 +724,16 @@ export default {
           chip = { x: x1 + THUMB_PAD, y: top + THUMB_PAD,
                    w: Math.min(THUMB_W, w - 2 * THUMB_PAD), h: SEG_H - 2 * THUMB_PAD };
           ctx.save();
-          this.roundRect(chip.x, chip.y, chip.w, chip.h, 4);
+          this.roundRect(ctx, chip.x, chip.y, chip.w, chip.h, 4);
           ctx.clip();
-          this.drawImageCover(thumb, chip.x, chip.y, chip.w, chip.h);
+          this.drawImageCover(ctx, thumb, chip.x, chip.y, chip.w, chip.h);
           ctx.restore();
         }
 
         // Re-trace the block's outline before stroking: save/restore doesn't
         // preserve the current path, so after the chip's clip the stroke would
         // otherwise trace the chip's rectangle instead of the whole block.
-        this.roundRect(x1, top, w, SEG_H, 6);
+        this.roundRect(ctx, x1, top, w, SEG_H, 6);
         ctx.lineWidth = isSelected ? 2 : 1;
         ctx.strokeStyle = isSelected ? '#e6e6ea' : colors.stroke;
         ctx.stroke();
@@ -674,7 +775,7 @@ export default {
             ? (k >= dropFrom && k < dropFrom + this.fileDropCount)
             : s.id === this.clipDrop.id;
           if (covered) {
-            this.roundRect(x1, top, w, SEG_H, 6);
+            this.roundRect(ctx, x1, top, w, SEG_H, 6);
             ctx.setLineDash([5, 4]);
             ctx.lineWidth = 2;
             ctx.strokeStyle = '#4dd0e1';
@@ -689,7 +790,7 @@ export default {
       if (this.appendDropTrack === tIdx) {
         const x1 = segs.length ? this.timeToX(segs[segs.length - 1].end) + 2 : LEFT;
         ctx.save();
-        this.roundRect(x1, top, 180, SEG_H, 6);
+        this.roundRect(ctx, x1, top, 180, SEG_H, 6);
         ctx.setLineDash([5, 4]);
         ctx.lineWidth = 2;
         ctx.strokeStyle = '#4dd0e1';
@@ -722,17 +823,16 @@ export default {
         ctx.restore();
       }
 
-      this.drawReorderIndicator(tIdx, top);
+      this.drawReorderIndicator(ctx, tIdx, top);
     },
 
     // Insertion indicator for the engaged reorder drag — drawn on the target
     // row (the one under the pointer, which may differ from the source row).
-    drawReorderIndicator(tIdx, top) {
+    drawReorderIndicator(ctx, tIdx, top) {
       if (!this.segDragEngaged || this.dropTrack !== tIdx) return;
       if (this.dropIndex < 0) return;
       // Within one track, landing back in the original slot is a no-op.
       if (tIdx === this.segDragTrack && this.dropTo === this.segDragFrom) return;
-      const ctx = this.ctx;
       const bx = this.timeToX(this.boundsOf(tIdx)[this.dropIndex]);
 
       ctx.save();
@@ -812,7 +912,7 @@ export default {
     markThumbReady(entry) {
       if (entry.ready) return;
       entry.ready = true;
-      this.draw();  // repaint so the freshly decoded frame shows up
+      this.invalidate();  // repaint so the freshly decoded frame shows up
     },
 
     disposeThumb(url) {
@@ -844,12 +944,12 @@ export default {
     },
 
     // Draw a video frame filling (x, y, w, h), cover-cropped like object-fit:cover.
-    drawImageCover(video, x, y, w, h) {
+    drawImageCover(ctx, video, x, y, w, h) {
       const vw = video.videoWidth, vh = video.videoHeight;
       if (!vw || !vh) return;
       const scale = Math.max(w / vw, h / vh);
       const dw = vw * scale, dh = vh * scale;
-      this.ctx.drawImage(video, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+      ctx.drawImage(video, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
     },
 
     // ---- events out -------------------------------------------------------
@@ -959,11 +1059,11 @@ export default {
           this.clipDrop = null;
           this.appendDropTrack = null;
           this.fileInsert = ins;
-          if (changed) this.draw();
+          if (changed) this.invalidate();
           return;
         }
       }
-      if (this.fileInsert) { this.fileInsert = null; this.draw(); }
+      if (this.fileInsert) { this.fileInsert = null; this.invalidate(); }
       const seg = this.findSegAt(x, y);
       if (!seg) {
         // A row's empty tail still claims the drag so a drop there fires (OS
@@ -972,7 +1072,7 @@ export default {
         const row = this.rowAt(y);
         if (!row) {
           if (this.clipDrop || this.appendDropTrack != null) {
-            this.clipDrop = null; this.appendDropTrack = null; this.draw();
+            this.clipDrop = null; this.appendDropTrack = null; this.invalidate();
           }
           return;  // not over a track row: don't claim the drag — no drop here
         }
@@ -985,7 +1085,7 @@ export default {
         if (this.clipDrop || this.appendDropTrack !== appendTrack) {
           this.clipDrop = null;
           this.appendDropTrack = appendTrack;
-          this.draw();
+          this.invalidate();
         }
         return;
       }
@@ -999,14 +1099,14 @@ export default {
       if (this.appendDropTrack != null) this.appendDropTrack = null;
       if (!this.clipDrop || this.clipDrop.id !== seg.id) {
         this.clipDrop = { track: seg.track, id: seg.id };
-        this.draw();
+        this.invalidate();
       }
     },
 
     onDragLeave() {
       if (this.clipDrop || this.appendDropTrack != null || this.fileInsert) {
         this.clipDrop = null; this.fileDropCount = 1;
-        this.appendDropTrack = null; this.fileInsert = null; this.draw();
+        this.appendDropTrack = null; this.fileInsert = null; this.invalidate();
       }
     },
 
@@ -1034,7 +1134,7 @@ export default {
       this.fileDropCount = 1;
       this.appendDropTrack = null;
       this.fileInsert = null;
-      this.draw();
+      this.invalidate();
       e.preventDefault();
       if (!target) return;
 
@@ -1134,10 +1234,10 @@ export default {
         this.clipDrop = null;
         this.appendDropTrack = null;
         this.fileInsert = ins;
-        if (changed) this.draw();
+        if (changed) this.invalidate();
         return;
       }
-      if (this.fileInsert) { this.fileInsert = null; this.draw(); }
+      if (this.fileInsert) { this.fileInsert = null; this.invalidate(); }
       const seg = this.findSegAt(pos.x, pos.y);
       if (!seg) {
         // Past the track's last block but still within its row: claim the drag
@@ -1145,7 +1245,7 @@ export default {
         const row = this.rowAt(pos.y);
         if (!row) {
           if (this.clipDrop || this.appendDropTrack != null) {
-            this.clipDrop = null; this.appendDropTrack = null; this.draw();
+            this.clipDrop = null; this.appendDropTrack = null; this.invalidate();
           }
           return;
         }
@@ -1156,7 +1256,7 @@ export default {
         if (this.clipDrop || this.appendDropTrack !== appendTrack) {
           this.clipDrop = null;
           this.appendDropTrack = appendTrack;
-          this.draw();
+          this.invalidate();
         }
         return;
       }
@@ -1168,7 +1268,7 @@ export default {
       if (this.appendDropTrack != null) this.appendDropTrack = null;
       if (!this.clipDrop || this.clipDrop.id !== seg.id) {
         this.clipDrop = { track: seg.track, id: seg.id };
-        this.draw();
+        this.invalidate();
       }
     },
 
@@ -1190,7 +1290,7 @@ export default {
       this.fileDropCount = 1;
       this.appendDropTrack = null;
       this.fileInsert = null;
-      this.draw();
+      this.invalidate();
       if (!target) return;
 
       const dt = e.dataTransfer;
@@ -1238,7 +1338,7 @@ export default {
         if (bestIdx >= 0 && bestD <= ONSET_TOL_PX) {
           this.onsetIdx = bestIdx;
           this.$emit('beatonset', { index: bestIdx, t: this.beats.beats[bestIdx] });
-          this.draw();
+          this.invalidate();
           return;
         }
       }
@@ -1250,7 +1350,7 @@ export default {
         this.scrubT = this.clampScrub(x);
         this.lastSeekEmit = 0;
         this.emitSeek(true);
-        this.draw();
+        this.draw();  // playhead-only: the static layer is unchanged
         if (this.$refs.canvas) this.$refs.canvas.style.cursor = 'ew-resize';
         return;
       }
@@ -1287,7 +1387,7 @@ export default {
       if (this.scrubbing) {
         this.scrubT = this.clampScrub(x);
         this.emitSeek(false);  // throttled — the preview follows along
-        this.draw();
+        this.draw();  // playhead-only: the static layer is unchanged
         return;
       }
 
@@ -1343,7 +1443,7 @@ export default {
           this.dropIndex = -1;
           this.dropTo = -1;
         }
-        this.draw();
+        this.invalidate();  // lifted block + insertion indicator moved
         canvas.style.cursor = 'grabbing';
         return;
       }
@@ -1396,7 +1496,7 @@ export default {
         this.dropIndex = -1;
         this.dropTo = -1;
         if (didReorder) this.suppressNextClick = true; // swallow the click that follows
-        else this.draw();                              // clear indicator + lifted styling
+        else this.invalidate();                        // clear indicator + lifted styling
       }
 
       if (this.$refs.canvas) this.$refs.canvas.style.cursor = 'default';
@@ -1420,7 +1520,7 @@ export default {
       if (!this.localSelected || this.localSelected.track !== next.track
           || this.localSelected.id !== next.id) {
         this.localSelected = next;
-        this.draw();
+        this.invalidate();  // selection tint is part of the static layer
       }
       this.emitSelect(row.tIdx, seg ? seg.id : null);
     },
