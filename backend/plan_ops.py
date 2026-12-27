@@ -301,9 +301,27 @@ def assign_clip(seg: Segment, path: str) -> None:
     of its history so it stays reachable; assigning a path already in the
     history doesn't duplicate it there."""
     prev = seg.output_path
+    # A path already listed as an earlier take must not stay there once it's
+    # current again (e.g. re-picking a removed clip from the history).
+    seg.history = [p for p in seg.history if p != path]
     if prev and prev != path:
-        seg.history = [p for p in seg.history if p != path]
         seg.history.insert(0, prev)
     seg.status = 'done'
     seg.error = None
     seg.output_path = path
+
+
+def remove_clip(seg: Segment) -> bool:
+    """Detach this segment's current clip and mark it empty again. The take moves
+    to the front of its history (like :func:`assign_clip` does on replacement),
+    so it stays reachable via "Earlier renders" — only the reference is cleared,
+    the file itself stays in clips/. Returns False when there was no clip."""
+    prev = seg.output_path
+    if not prev:
+        return False
+    if prev not in seg.history:
+        seg.history.insert(0, prev)
+    seg.status = 'empty'
+    seg.error = None
+    seg.output_path = None
+    return True

@@ -38,6 +38,7 @@ from backend.plan_ops import (
     insert_segments,
     move_segment,
     move_segment_across_tracks,
+    remove_clip,
     remove_segment,
     resnap_after_resize,
     resize_segment,
@@ -492,6 +493,7 @@ def build_page() -> None:
                                 on_generate=lambda: generate_selected_segment(),
                                 on_history_select=lambda path: on_history_select(path),
                                 on_media_drop=lambda: handle_media_drop(),
+                                on_remove_clip=lambda: remove_selected_clip(),
                                 on_mirror_toggle=lambda value: handle_segment_mirror(value),
                                 on_analyze_beats=lambda: analyze_project_beats(),
                                 on_expand_clip=lambda: expand_selected_clip(),
@@ -1704,6 +1706,28 @@ def build_page() -> None:
             segment_widget.reset_upload(which)
             save_plan(load_plan())
             show_selection()
+
+        def remove_selected_clip() -> None:
+            """Detach the selected segment's clip (Load tab's corner X). The take
+            moves to the front of its history, so it stays reachable via the Edit
+            tab's "Earlier renders"; only the reference is cleared — the file
+            stays in clips/."""
+            seg = current_segment()
+            if seg is None:
+                ui.notify('Select a video segment first.', type='warning')
+                return
+            # A queued/in-flight render would reassign the clip when it lands.
+            if seg.status in ('queued', 'rendering'):
+                ui.notify('Wait for this segment to finish rendering first.', type='warning')
+                return
+            if not remove_clip(seg):
+                ui.notify('This segment has no clip loaded yet.', type='warning')
+                return
+            segment_widget.reset_upload('clip')  # don't leave a stale file listed
+            save_plan(load_plan())
+            push_compositor(load_plan())  # the preview drops back to a placeholder
+            show_selection()
+            ui.notify("Clip removed — it's in this segment's render history.", type='positive')
 
         def copy_prev_end_frame() -> None:
             seg = current_segment()

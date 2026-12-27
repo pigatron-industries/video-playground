@@ -93,6 +93,7 @@ class SegmentTab:
         on_history_select=None,
         on_duration_change=None,
         on_media_drop=None,
+        on_remove_clip=None,
         on_mirror_toggle=None,
         on_analyze_beats=None,
         on_expand_clip=None,
@@ -107,6 +108,7 @@ class SegmentTab:
         self._on_history_select_cb = on_history_select
         self._on_duration_change_cb = on_duration_change
         self._on_media_drop_cb = on_media_drop
+        self._on_remove_clip_cb = on_remove_clip
         self._on_mirror_toggle_cb = on_mirror_toggle
         self._on_analyze_beats_cb = on_analyze_beats
         self._on_expand_clip_cb = on_expand_clip
@@ -224,9 +226,22 @@ class SegmentTab:
                         # Preview of the segment's current clip (first frame), so
                         # it's visible what the uploader below would replace.
                         # Hidden while the segment has no clip; app.py feeds the
-                        # URL through set_segment().
-                        self.clip_preview = ui.html('').classes('w-full')
-                        self.clip_preview.visible = False
+                        # URL through set_segment(). The relative wrapper anchors
+                        # the corner remove button over the preview.
+                        with ui.element('div').style('position: relative; width: 100%'):
+                            self.clip_preview = ui.html('').classes('w-full')
+                            self.clip_preview.visible = False
+                            # Top-left corner: detach this segment's clip (it moves
+                            # to the Edit tab's "Earlier renders" history). Only
+                            # shown while a clip is loaded — visibility set in
+                            # set_segment().
+                            self.clip_delete = ui.button(
+                                icon='close',
+                                on_click=self._emit_remove_clip,
+                            ).props('flat dense round color=white size=sm').style(
+                                'position: absolute; top: 4px; left: 4px;'
+                            )
+                            self.clip_delete.visible = False
 
                         # Upload a video (or audio, for audio-track segments)
                         # directly as this segment's clip — the alternative to
@@ -357,6 +372,11 @@ class SegmentTab:
             if hasattr(result, '__await__'):
                 await result
 
+    def _emit_remove_clip(self) -> None:
+        """The corner X on the Load-tab clip preview was clicked."""
+        if self._on_remove_clip_cb is not None:
+            self._on_remove_clip_cb()
+
     def _emit_remove_frame(self, which: str) -> None:
         if self._on_remove_frame_cb is not None:
             self._on_remove_frame_cb(which)
@@ -474,8 +494,11 @@ class SegmentTab:
         # The Load tab's preview shows the segment's current clip (if any),
         # flipped when the segment is mirrored. Setting mirror_switch.value
         # fires on_value_change; app.py no-ops when it already matches.
+        has_clip = bool(view.get('clip_url'))
         self._set_clip_preview(view.get('clip_url'), bool(view.get('mirror')),
                                view.get('kind') or 'video')
+        # The corner remove button only makes sense while a clip is loaded.
+        self.clip_delete.visible = has_clip
         self.mirror_row.visible = not is_audio
         self.mirror_switch.value = bool(view.get('mirror'))
         # Beat analysis only makes sense for audio segments; the full-length
