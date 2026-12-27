@@ -146,41 +146,55 @@ def extract_audio_clip(src: Path | str) -> Path:
         tmp_path.unlink(missing_ok=True)
 
 
-def _final_key(sources: list[str], sizes: list[tuple[int, int] | None],
-               audio_items: list[tuple[str, float]]) -> str:
+def _final_key(sources: list[str | None], sizes: list[tuple[int, int] | None],
+               durations: list[float], audio_items: list[tuple[str, float]]) -> str:
     """Content key for the final export — the source clip identities in concat
-    order, the letterbox target box they're fitted to and the audio bed's clip
-    identities + lengths. Recorded beside final.mp4 as a .key sidecar, so an
-    unchanged plan (picture *and* sound) makes Render a no-op."""
+    order (``None`` for a black placeholder), their lengths, the letterbox target
+    box they're fitted to and the audio bed's clip identities + lengths. Recorded
+    beside final.mp4 as a .key sidecar, so an unchanged plan (picture *and* sound)
+    makes Render a no-op."""
     width = max((w for w, _ in sizes if w), default=768)
     height = max((h for _, h in sizes if h), default=448)
-    material = {"sources": [Path(p).name for p in sources],
+    material = {"sources": [[Path(p).name if p else None, round(d, 3)]
+                            for p, d in zip(sources, durations)],
                 "w": _even(width), "h": _even(height),
                 "audio": [[Path(p).name, round(dur, 3)] for p, dur in audio_items]}
     return hashlib.sha256(json.dumps(material).encode("utf-8")).hexdigest()[:16]
 
 
-def _final_piece_key(clip: str, width: int, height: int) -> str:
+def _final_piece_key(clip: str | None, width: int, height: int,
+                     duration: float) -> str:
     """Content key for one segment's letterbox-fitted piece of the final export —
-    clip identity (content-addressed name) and the target box it's fitted to.
-    Pieces are cached under their key, so an untouched segment never re-encodes
-    even when its neighbours change."""
-    material = {"w": width, "h": height, "clip": Path(clip).name}
+    clip identity (content-addressed name; ``None`` for a black placeholder), the
+    target box it's fitted to and its length. Pieces are cached under their key,
+    so an untouched segment never re-encodes even when its neighbours change."""
+    material = {"w": width, "h": height,
+                "clip": Path(clip).name if clip else None,
+                "dur": round(duration, 3)}
     return hashlib.sha256(json.dumps(material).encode("utf-8")).hexdigest()[:16]
 
 
-def render_final_piece(src: str, width: int, height: int, out_path: Path) -> Path:
-    """Render one source clip as a standalone piece of the final export: scaled
-    to fit inside ``width``×``height`` keeping its aspect ratio and letterboxed
-    with black padding — the same chain (and pixels) the mixed-size concat
-    fallback has always produced, just cached per segment."""
-    vf = (f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-          f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p")
-    args = ["ffmpeg", "-y", "-i", str(src), "-vf", vf,
-            "-c:v", "libx264", "-crf", FINAL_CRF, "-preset", PRESET,
-            # moov atom up front so browsers can start playback/seeking without
-            # fetching the file tail first.
-            "-movflags", "+faststart", "-an"]
+def render_final_piece(src: str | None, width: int, height: int,
+                       duration: float, out_path: Path) -> Path:
+    """Render one segment as a standalone piece of the final export: scaled to fit
+    inside ``width``×``height`` keeping its aspect ratio and letterboxed with
+    black padding — the same chain (and pixels) the mixed-size concat fallback has
+    always produced, just cached per segment. A clip-less segment (empty
+    placeholder, queued or failed render) contributes a black piece of its own
+    duration instead, so the export keeps the timeline's shape."""
+    if src:
+        vf = (f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+              f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p")
+        args = ["ffmpeg", "-y", "-i", str(src), "-vf", vf]
+    else:
+        args = ["ffmpeg", "-y", "-f", "lavfi", "-i",
+                f"color=c=black:s={width}x{height}:r={DEFAULT_FPS:g}"
+                f":d={duration:.3f}",
+                "-vf", f"fps={DEFAULT_FPS:g},format=yuv420p"]
+    args += ["-c:v", "libx264", "-crf", FINAL_CRF, "-preset", PRESET,
+             # moov atom up front so browsers can start playback/seeking without
+             # fetching the file tail first.
+             "-movflags", "+faststart", "-an"]
     _run_ffmpeg_to(args, out_path)
     if not _output_is_decodable(out_path):
         # Drop it rather than cache a corrupt piece: the final splice would
@@ -191,8 +205,14 @@ def render_final_piece(src: str, width: int, height: int, out_path: Path) -> Pat
 
 
 def concat_segments(plan: RenderPlan) -> Path:
-    """Concat every *video* track's segments into final.mp4, then mux the audio
-    track's clips (if any) in as the soundtrack.
+    """Render the plan's full video into final.mp4 and mux the audio track's
+    clips (if any) in as the soundtrack.
+
+    When the on-screen layout has more than one slot — side video tracks, or a
+    mirror-right copy of the left one — the picture is the composited timeline:
+    the same pixels the preview shows (every visible track fitted into its cell),
+    produced by the incremental composite pipeline and remuxed into final.mp4.
+    A single-track project keeps the simpler splice path below.
 
     Incremental like the composite preview: when every clip shares one size the
     export is a lossless stream-copy splice of the source clips themselves (a
@@ -204,26 +224,12 @@ def concat_segments(plan: RenderPlan) -> Path:
     box + audio bed), making an unchanged Render click a no-op; stale pieces are
     swept after each build.
 
-    Multi-track compositing is not wired up here yet — side video tracks are
-    stored but don't play; the audio track does contribute: its segments' clips
-    are concatenated (each trimmed to its segment length, resampled to a common
-    rate) into one audio bed and muxed onto the picture with -shortest."""
+    The audio track contributes: its segments' clips are concatenated (each
+    trimmed to its segment length, resampled to a common rate) into one audio
+    bed and muxed onto the picture with -shortest."""
     root = project_dir()
     final_path = root / "final.mp4"
-    # Every video segment contributes its own clip, main track first. (Multi-track
-    # compositing is not wired up yet — side tracks are stored but don't play.)
-    sources = [s.output_path for t in plan.video_tracks for s in t.segments]
-
-    # The concat demuxer's stream-copy mode needs identical video parameters on
-    # every input. Uploaded/generated clips can differ in size, so probe first:
-    # uniform sizes keep the fast copy path; mixed sizes fall back to cached
-    # letterboxed pieces at the largest dimensions seen, which never distorts any
-    # clip (a clip whose size can't be read is ignored when sizing the box).
-    sizes = [probe_video_size(p) for p in sources]
-    known = [s for s in sizes if s is not None]
-    uniform = bool(known) and len(known) == len(sizes) and len(set(sizes)) == 1
-    width = _even(max(w for w, _ in known)) if known else 768
-    height = _even(max(h for _, h in known)) if known else 448
+    layout = composite_layout(plan)
 
     audio_track = plan.audio_track
     # (clip path, segment length in seconds): each clip is trimmed to its
@@ -231,7 +237,58 @@ def concat_segments(plan: RenderPlan) -> Path:
     audio_items = ([(s.output_path, s.duration_seconds) for s in audio_track.segments]
                    if audio_track is not None else [])
 
-    key = _final_key(sources, sizes, audio_items)
+    # Compositing path: several slots on screen -> final.mp4 is the composited
+    # picture plus the audio bed. The composite pipeline is incremental and a
+    # no-op when nothing changed, so an unchanged Render click stays cheap; the
+    # sidecar key covers both the picture content and the soundtrack, so either
+    # changing rebuilds (and re-muxes) the export.
+    if layout and len(layout) > 1:
+        ckey = composite_key(plan)
+        key = hashlib.sha256(json.dumps(
+            {"composite": ckey, "audio": _audio_strip_key(audio_items)},
+            sort_keys=True).encode("utf-8")).hexdigest()[:16]
+        with _path_lock(final_path):
+            if _sidecar_matches(final_path, key):
+                return final_path
+            # The composite itself is cached window-by-window; this call only
+            # re-renders what changed (or nothing at all when it's fresh).
+            picture = render_composite(plan, root)
+            # Remux the preview file into the fixed export name — a copy, not a
+            # rename, so composite.mp4 stays where the live preview expects it.
+            _copy_concat([picture], final_path)
+            if not _output_is_decodable(final_path):
+                # Never cache a corrupt export: without the sidecar stamp nothing
+                # claims it is fresh, and deleting lets the next Render retry.
+                final_path.unlink(missing_ok=True)
+                raise RuntimeError(f"final concat failed validation: {final_path}")
+            _sidecar(final_path).write_text(key)
+        if audio_items:
+            _mux_audio_bed(final_path, audio_items)
+        return final_path
+
+    # Single-slot path: every video segment contributes its own clip, main track
+    # first — a plain end-to-end splice of the timeline. A segment without a clip
+    # (empty placeholder, queued or failed render) contributes a black piece of
+    # its own duration instead, so the export keeps the timeline's shape.
+    video_segs = [s for t in plan.video_tracks for s in t.segments]
+    sources = [s.output_path if s.status == 'done' and s.output_path else None
+               for s in video_segs]
+    durations = [s.duration_seconds for s in video_segs]
+
+    # The concat demuxer's stream-copy mode needs identical video parameters on
+    # every input. Uploaded/generated clips can differ in size, so probe first:
+    # uniform sizes keep the fast copy path; mixed sizes (or any clip-less
+    # segment) fall back to cached letterboxed pieces at the largest dimensions
+    # seen, which never distorts any clip (a clip whose size can't be read is
+    # ignored when sizing the box).
+    sizes = [probe_video_size(p) if p else None for p in sources]
+    known = [s for s in sizes if s is not None]
+    uniform = (not any(s is None for s in sources) and bool(known)
+               and len(known) == len(sizes) and len(set(sizes)) == 1)
+    width = _even(max(w for w, _ in known)) if known else 768
+    height = _even(max(h for _, h in known)) if known else 448
+
+    key = _final_key(sources, sizes, durations, audio_items)
     with _path_lock(final_path):
         # An existing final.mp4 only counts as fresh when its sidecar records
         # this exact plan's key — picture order and soundtrack included.
@@ -246,13 +303,13 @@ def concat_segments(plan: RenderPlan) -> Path:
         else:
             pieces_dir.mkdir(parents=True, exist_ok=True)
             piece_paths: list[Path] = []
-            for src in sources:
-                ppath = pieces_dir / f"{_final_piece_key(src, width, height)}.mp4"
+            for src, dur in zip(sources, durations):
+                ppath = pieces_dir / f"{_final_piece_key(src, width, height, dur)}.mp4"
                 with _path_lock(ppath):
                     # Content-addressed name: an existing file is by definition
                     # the right content (and complete — writes are atomic).
                     if not ppath.exists():
-                        render_final_piece(src, width, height, ppath)
+                        render_final_piece(src, width, height, dur, ppath)
                 piece_paths.append(ppath)
             _copy_concat(piece_paths, final_path)
 
@@ -272,7 +329,8 @@ def concat_segments(plan: RenderPlan) -> Path:
     # Garbage collection — pieces are content-addressed, so old keys linger as
     # orphans once the plan moves on; drop everything this export no longer uses
     # (the uniform path has none, so switching back to uniform sizes sweeps them).
-    keep_pieces = ({f"{_final_piece_key(p, width, height)}.mp4" for p in sources}
+    keep_pieces = ({f"{_final_piece_key(p, width, height, d)}.mp4"
+                    for p, d in zip(sources, durations)}
                    if not uniform else set())
     if pieces_dir.exists():
         for pfile in pieces_dir.glob("*.mp4"):
@@ -383,7 +441,7 @@ FINAL_CRF = "21"
 # the pixel layout changes in a way the segment list doesn't capture (e.g. the
 # switch from letterboxed to full-height fitting), so caches rendered under the
 # old rules invalidate themselves instead of being served stale.
-_FIT_FORMAT = "full-height-1"
+_FIT_FORMAT = "full-height-2"  # v2: fps-before-trim piece filter order (fixes accumulating drift)
 
 # Process-wide locks keyed by output path. NiceGUI runs one page instance per
 # browser tab, so every open tab schedules its own composite renders — without
@@ -403,6 +461,15 @@ def _path_lock(path: Path) -> threading.Lock:
         return lock
 
 
+# Generous per-ffmpeg-call ceiling: every call in the pipeline (piece, strip
+# remux, chunk, composite) finishes in well under this even for long timelines.
+# ffmpeg 8.x can intermittently deadlock its filtergraph on multi-input jobs
+# (all threads idle, no packets flowing) — without a timeout such a hang blocks
+# the render forever and the preview never lands. On timeout the child is
+# killed, the call raises, and the scheduler's backoff retries it.
+_FFMPEG_TIMEOUT_S = 1800
+
+
 def _run_ffmpeg_to(args: list[str], out_path: Path) -> None:
     """Run ffmpeg (``args`` excludes the output file), writing to a temp file
     beside ``out_path`` and atomically renaming it into place.
@@ -419,7 +486,8 @@ def _run_ffmpeg_to(args: list[str], out_path: Path) -> None:
         f".{out_path.stem}.{os.getpid()}-{uuid.uuid4().hex[:8]}.part"
         f"{out_path.suffix or '.mp4'}")
     try:
-        subprocess.run([*args, str(tmp)], check=True, capture_output=True)
+        subprocess.run([*args, str(tmp)], check=True, capture_output=True,
+                       timeout=_FFMPEG_TIMEOUT_S)
         os.replace(tmp, out_path)
     finally:
         tmp.unlink(missing_ok=True)  # a no-op once the rename succeeded
@@ -643,11 +711,21 @@ def render_segment_piece(seg: Segment, width: int, height: int, out_path: Path) 
     dur = round(seg.duration_seconds, 3)
     flip = ",hflip" if seg.mirror else ""
     args = ["ffmpeg", "-y"]
-    if seg.output_path:
+    # A clip that's recorded on the segment but gone from disk (moved/renamed/
+    # deleted outside the app) renders as black like a clip-less segment, rather
+    # than failing the whole track strip and the composite with it.
+    if seg.output_path and Path(seg.output_path).exists():
         size = probe_video_size(seg.output_path)
+        # Resample to the fixed rate *before* trimming: trimming a differently
+        # rated source (e.g. 30fps clips on a 24fps timeline) keeps whole source
+        # frames, and the last one can extend past ``dur`` — the fps filter then
+        # rounds the span up to the next frame boundary, making every piece up to
+        # a frame longer than nominal. Those errors accumulate through the strip
+        # concat and drag segment cuts off the beat grid by the end of the
+        # timeline. Trimming after ``fps`` lands on exact CFR boundaries instead.
         args += ["-i", str(seg.output_path),
-                 "-vf", (f"trim=duration={dur},setpts=PTS-STARTPTS,"
-                         f"fps={DEFAULT_FPS:g},"
+                 "-vf", (f"fps={DEFAULT_FPS:g},"
+                         f"trim=duration={dur},setpts=PTS-STARTPTS,"
                          f"{_full_height_fit(size, width, height)},"
                          f"setsar=1{flip},format=yuv420p")]
     else:
@@ -681,7 +759,8 @@ def _copy_concat(sources: list[Path], out_path: Path) -> None:
                         # Stream-copy remux: still moves moov to the front so
                         # the browser can stream composite.mp4 / final.mp4.
                         "-movflags", "+faststart", str(tmp)],
-                       check=True, capture_output=True)
+                       check=True, capture_output=True,
+                       timeout=_FFMPEG_TIMEOUT_S)
         os.replace(tmp, out_path)
     finally:
         list_path.unlink(missing_ok=True)

@@ -178,6 +178,21 @@ def save_clip(src: Path | str) -> Path:
     return dest
 
 
+def resolve_clip(value: str | Path) -> Path:
+    """Resolve a clip reference from an API/MCP request to an existing file.
+
+    Accepts either any filesystem path (the caller stores it content-addressed
+    via :func:`save_clip`) or a filename already in the project's clips/ folder
+    (as returned by the upload endpoints). Raises FileNotFoundError otherwise."""
+    src = Path(value).expanduser()
+    if src.is_file():
+        return src
+    stored = project_dir() / "clips" / value
+    if stored.exists():
+        return stored
+    raise FileNotFoundError(f"No clip file found for {value!r}")
+
+
 def save_render(src: Path | str) -> Path:
     """Store a derived render (e.g. a segment's composited preview video) under
     a content-addressed name in the project's renders/ folder.

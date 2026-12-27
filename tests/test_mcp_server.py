@@ -141,7 +141,20 @@ def test_update_segment_assigns_clip_by_name(project):
     seg = insert_segment(0)
     updated = update_segment(seg["id"], clip="stored.mp4")
     assert updated["status"] == "done"
-    assert updated["output_path"].endswith("stored.mp4")
+    # Stored content-addressed in clips/, like insert_segment's clip.
+    stored = storage.project_dir() / "clips" / Path(updated["output_path"]).name
+    assert stored.exists() and stored.read_bytes() == b"x"
+
+
+def test_update_segment_assigns_clip_by_path(project, tmp_path):
+    """Like insert_segment's clip: any filesystem path is copied into clips/."""
+    src = tmp_path / "raw-take.mp4"
+    src.write_bytes(b"x")
+    seg = insert_segment(0)
+    updated = update_segment(seg["id"], clip=str(src))
+    assert updated["status"] == "done"
+    stored = storage.project_dir() / "clips" / Path(updated["output_path"]).name
+    assert stored.exists()
 
 
 def test_delete_and_duplicate(project):

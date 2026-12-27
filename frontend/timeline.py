@@ -16,7 +16,8 @@ class Timeline(Element, component='timeline.js'):
     def __init__(self, *, tracks=None, segment_status=None, segment_prompts=None,
                  segment_thumbs=None, beats=None, energy=None, structure=None,
                  on_select=None, on_resize=None, on_reorder=None, on_seek=None,
-                 on_clip_drop=None, on_file_drop=None, on_beat_onset=None):
+                 on_clip_drop=None, on_file_drop=None, on_beat_onset=None,
+                 on_boundary_move=None):
         super().__init__()
         # One row per track: {segments: [{id, duration}], hidden, kind}. Hidden
         # rows (e.g. the right video track while mirroring) stay in the list so
@@ -46,6 +47,8 @@ class Timeline(Element, component='timeline.js'):
             self.on('filedrop', on_file_drop)  # e.args = {'track': int, 'id': str|None, 'names': [str], 'slot': int|None}
         if on_beat_onset:
             self.on('beatonset', on_beat_onset)  # e.args = {'index': int, 't': float} — Cmd-clicked beat tick
+        if on_boundary_move:
+            self.on('boundarymove', on_boundary_move)  # e.args = {'index': int, 't': float} — dragged section-change line
 
     def load(self, tracks, statuses, prompts, thumbs=None):
         """Replace everything in one round trip."""

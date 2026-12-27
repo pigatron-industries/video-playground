@@ -179,8 +179,10 @@ def update_segment(segment_id: str, duration: float | None = None,
         duration: New length in seconds (later segments on its track shift).
         prompt: Generation prompt text.
         mirror: Whether the clip plays horizontally flipped.
-        clip: Content-addressed filename in clips/ — assigns it and marks the
-            segment done, like dropping a file onto its timeline block.
+        clip: Either an absolute filesystem path (stored content-addressed in
+            clips/, like insert_segment's) or a filename already in clips/ —
+            either way it assigns the clip and marks the segment done, like
+            dropping a file onto its timeline block.
 
     Returns the updated segment.
     """
@@ -198,10 +200,11 @@ def update_segment(segment_id: str, duration: float | None = None,
         seg.mirror = mirror
         changed = True
     if clip is not None:
-        clip_path = storage.project_dir() / "clips" / clip
-        if not clip_path.exists():
-            raise RuntimeError(f"No clip {clip} in the project's clips/")
-        assign_clip(seg, str(clip_path))
+        try:
+            src = storage.resolve_clip(clip)
+        except FileNotFoundError as exc:
+            raise RuntimeError(str(exc))
+        assign_clip(seg, str(storage.save_clip(src)))
         changed = True
     if changed:
         storage.save_plan(plan)

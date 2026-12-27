@@ -21,7 +21,10 @@
 // row and slot; when a drag crosses rows, 'src_track' differs from 'track'.
 // 'seek' ({t}), 'beatonset' ({index, t}) — Cmd/Option-click on a beat tick marks
 // that detected beat as the onset (bar 1); Python remembers it and re-phases the
-// downbeat ticks from there. 'clipdrop' ({track, id, name}),
+// downbeat ticks from there. 'boundarymove' ({index, t}) — a dashed section-change
+// line was grabbed on the energy strip between the ruler and the track rows and
+// dragged to time ``t``; Python stores the new boundary list.
+// 'clipdrop' ({track, id, name}),
 // 'filedrop' ({track, id, names, slot}) — names are the stored clip filenames in drop
 // order; Python assigns them to the target segment and each one to its right. When
 // an OS file drag hovers near a slot boundary (``slot`` set), dropping instead
@@ -39,6 +42,7 @@ const ROW_GAP = 12;      // vertical gap between rows
 const EDGE_TOL = 10;      // grab tolerance (px) for a segment's right edge
 const SNAP_TOL_PX = 12;   // beat-snap radius (px): edges within this of a beat lock to it
 const ONSET_TOL_PX = 8;   // Cmd/Option-click radius (px) for grabbing a beat tick as the onset
+const BND_TOL_PX = 6;     // grab tolerance (px) for a section-change line
 const DROP_INSERT_TOL_PX = 12; // OS file drag within this of a slot boundary inserts new segments there
 const MIN_DURATION = 0.5; // keep in sync with backend/plan_ops.py
 const MIN_VISIBLE = 30;   // the ruler always spans at least this many seconds
@@ -128,6 +132,14 @@ export default {
       dropTrack: -1,
       dropIndex: -1,
       dropTo: -1,
+      // Section-change line drag: the index of the dashed boundary being moved
+      // (-1 when none), its locally-dragged time, and whether it actually moved
+      // (a plain click on a line shouldn't emit). The dragged line is drawn at
+      // ``bndDragT`` until Python echoes the settled boundaries back.
+      bndDragIdx: -1,
+      bndDragT: null,
+      bndMoved: false,
+      bndOffsetX: 0,
       downX: 0,
       downY: 0,
       suppressNextClick: false,
@@ -388,6 +400,27 @@ export default {
       return best;
     },
 
+    // The section-change line (dashed vertical) nearest x within grab tolerance,
+    // or null. Grabbing only works on the energy strip between the ruler and the
+    // track rows — that band is the handle for moving boundaries; elsewhere the
+    // lines are just dividers (the ruler strip above stays for scrubbing and
+    // onset clicks). ``index`` points into structure.boundaries.
+    findBoundaryAt(x, y) {
+      if (!this.structure || !this.structure.boundaries
+          || this.structure.boundaries.length === 0) return null;
+      // The energy strip's band (bandTop = RULER_Y + 18, ENERGY_BAND_H tall),
+      // with a couple of px of slack on each side.
+      const top = RULER_Y + 16;
+      const bottom = RULER_Y + 18 + ENERGY_BAND_H + 2;
+      if (y < top || y > bottom) return null;
+      let best = -1, bestD = Infinity;
+      for (let i = 0; i < this.structure.boundaries.length; i++) {
+        const d = Math.abs(this.timeToX(this.structure.boundaries[i]) - x);
+        if (d < bestD) { bestD = d; best = i; }
+      }
+      return bestD <= BND_TOL_PX ? { index: best, t: this.structure.boundaries[best] } : null;
+    },
+
     findSegAt(x, y) {
       const row = this.rowAt(y);
       if (!row) return null;
@@ -611,17 +644,42 @@ export default {
 
       // Structural section boundaries: thin dashed verticals across all rows at
       // each time the music changes (verse→chorus, drop, …). Drawn over the
-      // blocks so they read as dividers between segments.
+      // blocks so they read as dividers between segments. The line being dragged
+      // follows ``bndDragT`` instead of its stored time until Python echoes back.
       if (this.structure && this.structure.boundaries && this.structure.boundaries.length > 0) {
         ctx.save();
-        ctx.strokeStyle = 'rgba(230,230,234,0.45)';
-        ctx.lineWidth = 1;
-        ctx.setLineDash([3, 3]);
         const rows = this.visRows();
         const bottom = rows.length ? rows[rows.length - 1].top + SEG_H : RULER_Y;
-        for (const t of this.structure.boundaries) {
+        for (let i = 0; i < this.structure.boundaries.length; i++) {
+          const dragging = i === this.bndDragIdx && this.bndDragT != null;
+          const t = dragging ? this.bndDragT : this.structure.boundaries[i];
           if (t > rulerEnd) break;  // boundaries beyond the visible range
           const x = this.timeToX(t);
+          ctx.strokeStyle = dragging ? '#e6e6ea' : 'rgba(230,230,234,0.45)';
+          ctx.lineWidth = dragging ? 1.5 : 1;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(x, RULER_Y);
+          ctx.lineTo(x, bottom + 4);
+          ctx.stroke();
+          // Grab knob where the line crosses the energy strip — that band is the
+          // drag handle for moving the boundary (see findBoundaryAt).
+          ctx.setLineDash([]);
+          ctx.strokeStyle = dragging ? '#4dd0e1' : 'rgba(230,230,234,0.85)';
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.moveTo(x, RULER_Y + 19);
+          ctx.lineTo(x, RULER_Y + 17 + ENERGY_BAND_H);
+          ctx.stroke();
+        }
+        // While the dragged line is locked to a beat (snapping on), mark it with
+        // the bright cyan snap indicator used for resize edges.
+        if (this.bndDragIdx >= 0 && this.snapToBeat && this.bndDragT != null
+            && this.nearestBeat(this.bndDragT) != null) {
+          const x = this.timeToX(this.bndDragT);
+          ctx.strokeStyle = '#4dd0e1';
+          ctx.lineWidth = 2;
+          ctx.setLineDash([4, 3]);
           ctx.beginPath();
           ctx.moveTo(x, RULER_Y);
           ctx.lineTo(x, bottom + 4);
@@ -1424,6 +1482,18 @@ export default {
         }
       }
 
+      // Grabbed a section-change line -> drag it to a new time (snapping to a
+      // beat when the toggle is on). Checked before resize/reorder so the thin
+      // dashed line wins over whatever block edge or interior sits under it.
+      const b = this.findBoundaryAt(x, y);
+      if (b) {
+        this.bndDragIdx = b.index;
+        this.bndDragT = b.t;
+        this.bndOffsetX = this.timeToX(b.t) - x;
+        this.bndMoved = false;
+        return;
+      }
+
       // Ruler band (above the rows) -> scrub the playhead. Starts immediately
       // so a plain click seeks too; dragging streams 'seek' events.
       if (y < SEG_TOP - 6) {
@@ -1491,6 +1561,19 @@ export default {
         return;
       }
 
+      if (this.bndDragIdx >= 0) {
+        this.bndMoved = true;
+        const t = Math.max(0, this.xToTime(x + this.bndOffsetX));
+        // Beat snapping: lock the line to a nearby beat so section changes land
+        // on the music (same radius as resize edges). Unsnapped times keep full
+        // precision — round1 would pull them off the grid.
+        const snapped = this.nearestBeat(t);
+        this.bndDragT = snapped != null ? snapped : round3(t);
+        this.invalidate();  // the dragged line moved (static layer)
+        canvas.style.cursor = 'ew-resize';
+        return;
+      }
+
       if (this.segDragFrom >= 0) {
         if (!this.segDragEngaged) {
           if (Math.hypot(x - this.downX, y - this.downY) <= 4) return;
@@ -1529,7 +1612,8 @@ export default {
         return;
       }
 
-      if (y < SEG_TOP - 6) canvas.style.cursor = 'ew-resize';  // ruler band: scrubbable
+      if (this.findBoundaryAt(x, y)) canvas.style.cursor = 'ew-resize';  // energy-strip handle
+      else if (y < SEG_TOP - 6) canvas.style.cursor = 'ew-resize';  // ruler band: scrubbable
       else if (this.findResizeHandleAt(x, y)) canvas.style.cursor = 'ew-resize';
       else if (this.findSegAt(x, y)) canvas.style.cursor = 'grab';
       else canvas.style.cursor = 'default';
@@ -1545,6 +1629,20 @@ export default {
         this.suppressNextClick = true;
         if (this.$refs.canvas) this.$refs.canvas.style.cursor = 'default';
         return;
+      }
+
+      if (this.bndDragIdx >= 0) {
+        const idx = this.bndDragIdx;
+        const t = this.bndDragT;
+        this.bndDragIdx = -1;
+        this.bndDragT = null;
+        // Only a real move emits — a plain click on the line changes nothing.
+        // Python echoes the settled boundaries back via the structure prop.
+        if (this.bndMoved && t != null) {
+          this.$emit('boundarymove', { index: idx, t: round3(t) });
+          this.suppressNextClick = true;  // swallow the click that follows the drag
+        }
+        this.invalidate();
       }
 
       if (this.resizeId !== null) {

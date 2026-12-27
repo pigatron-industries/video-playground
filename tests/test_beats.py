@@ -19,6 +19,7 @@ from backend.beats import (
     beat_snapped_duration,
     load_cached_beats,
     save_beat_onset,
+    save_structure_boundaries,
 )
 from backend.models import RenderPlan, Segment, Track
 
@@ -184,6 +185,45 @@ def test_save_beat_onset_no_beats(tmp_path: Path) -> None:
     """A result with an empty beat list (energy-only analysis) → False."""
     _write_beat_cache(tmp_path, {'bpm': None, 'beats': []})
     assert save_beat_onset(tmp_path, 0) is False
+
+
+# ---- save_structure_boundaries ----------------------------------------------
+
+def test_save_structure_boundaries_writes_and_loads(tmp_path: Path) -> None:
+    """Manually moved section-change times land in the cache and survive a reload."""
+    items = [('/fake/clip.mp3', 10.0)]
+    key = _audio_strip_key(items)
+    _write_beat_cache(
+        tmp_path,
+        {'bpm': 120.0, 'beats': [0.5, 1.0],
+         'structure': {'boundaries': [4.0, 8.0]}},
+        key=key)
+
+    assert save_structure_boundaries(tmp_path, [8.5, 3.2]) is True
+
+    cache = tmp_path / 'renders' / 'beats.json'
+    data = json.loads(cache.read_text())
+    # Sorted and rounded on the way in.
+    assert data['result']['structure'] == {'boundaries': [3.2, 8.5]}
+    loaded = load_cached_beats(tmp_path, items)
+    assert loaded is not None
+    assert loaded['structure'] == {'boundaries': [3.2, 8.5]}
+
+
+def test_save_structure_boundaries_no_cache(tmp_path: Path) -> None:
+    """No cache file → False, nothing written."""
+    (tmp_path / 'renders').mkdir()
+    assert save_structure_boundaries(tmp_path, [1.0]) is False
+    assert not (tmp_path / 'renders' / 'beats.json').exists()
+
+
+def test_save_structure_boundaries_old_version(tmp_path: Path) -> None:
+    """A cache from an older analysis version → False."""
+    renders = tmp_path / 'renders'
+    renders.mkdir()
+    (renders / 'beats.json').write_text(
+        json.dumps({'v': _CACHE_VERSION - 1, 'result': {'bpm': 120.0, 'beats': [0.5]}}))
+    assert save_structure_boundaries(tmp_path, [1.0]) is False
 
 
 # ---- beat_snapped_duration -------------------------------------------------

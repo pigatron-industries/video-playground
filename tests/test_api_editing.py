@@ -194,6 +194,27 @@ def test_patch_duration_prompt_mirror(client):
     assert _plan(client).find(seg["id"]).prompt == "a drone shot"
 
 
+def test_patch_clip_by_path_copies_into_clips(client, tmp_path):
+    """PATCH's clip accepts any filesystem path (not just clips/ filenames) and
+    stores it content-addressed, like the insert endpoint."""
+    src = tmp_path / "raw-take.mp4"
+    src.write_bytes(b"fake-video-content")
+    seg = client.post("/api/projects/tracks/0/segments", json={}).json()["segment"]
+    r = client.patch(f"/api/projects/segments/{seg['id']}", json={"clip": str(src)})
+    assert r.status_code == 200
+    updated = r.json()["segment"]
+    assert updated["status"] == "done"
+    clip_name = Path(updated["output_path"]).name
+    assert (storage.project_dir() / "clips" / clip_name).exists()
+
+
+def test_patch_clip_missing_404(client):
+    seg = client.post("/api/projects/tracks/0/segments", json={}).json()["segment"]
+    r = client.patch(f"/api/projects/segments/{seg['id']}",
+                     json={"clip": "/nonexistent/file.mp4"})
+    assert r.status_code == 404
+
+
 def test_patch_unknown_segment_404(client):
     assert client.patch("/api/projects/segments/segdeadbeef",
                         json={"duration": 1.0}).status_code == 404

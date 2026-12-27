@@ -53,7 +53,7 @@ from backend.render import (
     render_composite,
 )
 from backend.beats import (analyze_beats, audio_items_from_plan, beat_snapped_duration,
-                           load_cached_beats, save_beat_onset)
+                           load_cached_beats, save_beat_onset, save_structure_boundaries)
 from backend.storage import (
     active_folder,
     load_plan,
@@ -611,6 +611,12 @@ def build_page() -> None:
             state['energy'] = energy if (energy and energy.get('sections')) else None
             timeline.set_energy(state['energy'])
             structure = beats.get('structure') if beats else None
+            # Manually dragged section-change lines (stored in the project file)
+            # take precedence over the analysis result — same rule as beat_onset,
+            # so tweaks survive a re-analysis after an audio edit.
+            manual_bounds = load_plan().section_boundaries if is_open() else None
+            if manual_bounds:
+                structure = {'boundaries': [round(float(b), 3) for b in manual_bounds]}
             state['structure'] = (structure
                                   if (structure and structure.get('boundaries')) else None)
             timeline.set_structure(state['structure'])
@@ -688,6 +694,31 @@ def build_page() -> None:
                 save_plan(plan)
             ui.notify(f'Onset set to beat {idx + 1} of {len(beats["beats"])}.',
                       type='positive')
+
+        def on_boundary_move(e) -> None:
+            """A dashed section-change line was dragged to a new time. The list is
+            re-sorted (lines can cross), pushed back to the widget, and persisted
+            in two places — mirroring ``on_beat_onset``: the analysis cache (fast
+            path when nothing about the audio changed) and the project file, which
+            is what actually survives re-analysis after an audio edit."""
+            idx = int(e.args.get('index', -1))
+            t = float(e.args.get('t', 0.0))
+            st = state.get('structure')
+            if not st or idx < 0 or idx >= len(st['boundaries']):
+                return  # stale index — the boundary list changed mid-drag
+            bounds = sorted(round(max(0.0, b), 3) for b in st['boundaries'])
+            bounds[idx] = round(max(0.0, t), 3)
+            bounds.sort()
+            new_struct = {'boundaries': bounds}
+            state['structure'] = new_struct
+            timeline.set_structure(new_struct)  # echo back so the prop stays in step
+            base = active_folder()
+            if base is not None:
+                save_structure_boundaries(base, bounds)
+            if is_open():
+                plan = load_plan()
+                plan.section_boundaries = bounds
+                save_plan(plan)
 
         # ------------------------------------------------------------------
         # State helpers
@@ -1275,6 +1306,7 @@ def build_page() -> None:
         timeline.on('clipdrop', on_clip_drop)
         timeline.on('filedrop', on_file_drop)
         timeline.on('beatonset', on_beat_onset)
+        timeline.on('boundarymove', on_boundary_move)
         compositor.on('tick', on_tick)
 
         # ------------------------------------------------------------------
@@ -1888,12 +1920,10 @@ def build_page() -> None:
                 ui.notify('Nothing to concat — the video tracks have no segments.',
                           type='warning')
                 return
-            # A segment counts as ready when it has a finished clip; anything
-            # else would concat as a gap.
-            missing = [s.id for s in segments if s.status != 'done']
-            if missing:
-                ui.notify(f'Segments not yet rendered: {missing}', type='negative')
-                return
+            # Segments without a finished clip (empty placeholders, queued or
+            # failed renders) export as black for their duration — the same rule
+            # the composite preview follows — so they no longer block Render.
+            # Only a video track with nothing on it at all has no picture.
             try:
                 final_path = await run.io_bound(concat_segments, plan)
             except Exception as exc:  # noqa: BLE001 — surface ffmpeg failures

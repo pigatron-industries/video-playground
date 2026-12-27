@@ -10,8 +10,8 @@ from backend.plan_ops import (DEFAULT_DURATION, add_segment, assign_clip,
                               resize_segment)
 from backend.queue import render_queue
 from backend.render import concat_segments
-from backend.storage import (active_folder, load_plan, project_dir, save_clip,
-                             save_image, save_plan, set_active_folder)
+from backend.storage import (active_folder, load_plan, project_dir, resolve_clip,
+                             save_clip, save_image, save_plan, set_active_folder)
 
 router = APIRouter()
 
@@ -45,9 +45,10 @@ class FillTrackRequest(BaseModel):
 
 class SegmentUpdateRequest(BaseModel):
     """Edit a segment in place; only the fields present are changed.
-    ``clip`` is a content-addressed filename in clips/ (as returned by the
-    upload endpoints) — assigning it makes the segment playable straight away,
-    the same as dropping a file onto its timeline block."""
+    ``clip`` is either an absolute filesystem path (stored content-addressed in
+    clips/ like InsertSegmentRequest's) or a filename already in clips/ — either
+    way it makes the segment playable straight away, the same as dropping a file
+    onto its timeline block."""
     duration: float | None = None
     prompt: str | None = None
     mirror: bool | None = None
@@ -344,10 +345,11 @@ def update_segment(segment_id: str, req: SegmentUpdateRequest) -> dict:
         seg.mirror = req.mirror
         changed = True
     if req.clip is not None:
-        clip_path = project_dir() / "clips" / req.clip
-        if not clip_path.exists():
-            raise HTTPException(404, f"No clip {req.clip} in the project's clips/")
-        assign_clip(seg, str(clip_path))
+        try:
+            src = resolve_clip(req.clip)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc))
+        assign_clip(seg, str(save_clip(src)))
         changed = True
     if changed:
         save_plan(plan)

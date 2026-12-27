@@ -146,6 +146,11 @@ class RenderPlan(BaseModel):
     # renders/beats.json is rebuilt whenever the audio bed changes). None means
     # "use librosa's first detected beat" (index 0).
     beat_onset: int | None = None
+    # Manually adjusted section-change times (seconds), set by dragging the dashed
+    # boundary lines on the timeline. Takes precedence over the analysis result's
+    # ``structure.boundaries`` so manual tweaks survive re-analysis after an audio
+    # edit; None means "use whatever the analysis found".
+    section_boundaries: list[float] | None = None
 
     @model_validator(mode='before')
     @classmethod

@@ -587,6 +587,38 @@ def save_beat_onset(base_dir: Path, onset_index: int) -> bool:
     return True
 
 
+def save_structure_boundaries(base_dir: Path, boundaries: list[float]) -> bool:
+    """Record manually moved section-change times in the cached analysis.
+
+    The dashed boundary lines on the timeline can be dragged to new times; the
+    settled list is stored as ``result['structure']['boundaries']`` inside
+    ``renders/beats.json`` so reopening the project restores the tweaks. A fresh
+    analysis overwrites them (back to what the audio yields). The app also stores
+    the list in the project file (``RenderPlan.section_boundaries``), which takes
+    precedence — that's what survives cache invalidation when the audio bed
+    changes.
+
+    Returns True when the cache was updated, False when there's nothing to
+    update (missing/corrupt/stale-version cache)."""
+    cache_path = base_dir / "renders" / "beats.json"
+    try:
+        data = json.loads(cache_path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, dict) or data.get('v') != _CACHE_VERSION:
+        return False
+    result = data.get('result')
+    if not isinstance(result, dict):
+        return False
+    bounds = sorted(round(float(b), 3) for b in boundaries)
+    result['structure'] = {'boundaries': bounds}
+    try:
+        cache_path.write_text(json.dumps({'v': _CACHE_VERSION, 'result': result}))
+    except OSError:
+        return False
+    return True
+
+
 def beat_snapped_duration(beats: list[float], start: float, n_beats: int = 4) -> float | None:
     """Duration for a new segment starting at ``start`` that spans ``n_beats`` beats.
 

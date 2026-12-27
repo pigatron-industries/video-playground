@@ -85,9 +85,10 @@ def test_unchanged_plan_makes_render_a_noop(tmp_path: Path, monkeypatch) -> None
     # Unchanged plan: the sidecar key matches — nothing runs.
     render_mod.concat_segments(plan)
     assert len(calls) == 1
+    segs = plan.tracks[0].segments
     assert (tmp_path / 'final.key').read_text() == render_mod._final_key(
-        [s.output_path for s in plan.tracks[0].segments],
-        [(768, 448)] * 2, [])
+        [s.output_path for s in segs], [(768, 448)] * 2,
+        [s.duration_seconds for s in segs], [])
 
 
 def test_audio_edit_invalidates_the_key(tmp_path: Path, monkeypatch) -> None:
@@ -250,6 +251,74 @@ def test_corrupt_final_is_deleted_not_cached(tmp_path: Path, monkeypatch) -> Non
     assert not (tmp_path / 'final.mp4').exists()
     # No sidecar stamp either — nothing claims the failed export is fresh.
     assert not (tmp_path / 'final.key').exists()
+
+
+# --- multi-slot composited export ----------------------------------------------
+
+def _two_track_plan() -> RenderPlan:
+    """Main + left video track (two on-screen slots) plus an audio track."""
+    plan = _plan([_seg(clip='m1'), _seg(clip='m2')],   # main (track 0)
+                 [_seg(clip='l1')])                     # left (track 1)
+    audio = Track(kind='audio', segments=[_seg(seconds=3.0, clip='snd')])
+    audio.segments[0].output_path = _clip('snd.m4a')
+    plan.tracks.append(audio)
+    return plan
+
+
+def test_multi_track_export_uses_composite_pipeline(tmp_path: Path, monkeypatch) -> None:
+    """With several slots on screen the export is the composited picture: the
+    composite pipeline renders pieces/strips/chunks, and final.mp4 is a remux of
+    composite.mp4 with the audio bed muxed in."""
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls)
+    monkeypatch.setattr(render_mod, 'project_dir', lambda: tmp_path)
+    plan = _two_track_plan()
+
+    out = render_mod.concat_segments(plan)
+    assert out == tmp_path / 'final.mp4'
+    assert (tmp_path / 'final.key').exists()
+    # The composite preview was produced alongside the export.
+    assert (tmp_path / 'renders' / 'composite.mp4').exists()
+    # final.mp4 is a stream-copy remux of the composited picture (the atomic
+    # write goes through a hidden .part.mp4 temp beside it)...
+    assert any(_is_copy_splice(c) and '.final.' in Path(c[-1]).name
+               for c in calls)
+    # ...and the audio bed was muxed onto it (bed encode + mux).
+    assert any('-shortest' in c for c in calls)
+
+
+def test_multi_track_export_unchanged_is_a_noop(tmp_path: Path, monkeypatch) -> None:
+    """An unchanged Render click runs nothing: both the composite and the export
+    sidecars record their keys."""
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls)
+    monkeypatch.setattr(render_mod, 'project_dir', lambda: tmp_path)
+    plan = _two_track_plan()
+
+    render_mod.concat_segments(plan)
+    n = len(calls)
+    assert n > 0
+
+    render_mod.concat_segments(plan)
+    assert len(calls) == n  # nothing re-ran
+
+
+def test_multi_track_audio_edit_rebuilds_export(tmp_path: Path, monkeypatch) -> None:
+    """Swapping the soundtrack changes the export key even though the picture is
+    untouched — final.mp4 rebuilds (remux + bed + mux) while composite.mp4 stays
+    fresh."""
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls)
+    monkeypatch.setattr(render_mod, 'project_dir', lambda: tmp_path)
+    plan = _two_track_plan()
+
+    render_mod.concat_segments(plan)
+    n = len(calls)
+
+    plan.tracks[-1].segments[0].output_path = _clip('snd2.m4a')
+    render_mod.concat_segments(plan)
+    # +remux of the (fresh) composite, +bed re-encode, +mux — no chunk work.
+    assert len(calls) == n + 3
 
 
 def test_render_leaves_no_temp_files(tmp_path: Path, monkeypatch) -> None:

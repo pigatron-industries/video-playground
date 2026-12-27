@@ -143,7 +143,8 @@ timeline and edit it while you watch:
   4 beats)
 - `POST /api/projects/tracks/{i}/fill` — append segments up to `target_end`
 - `PATCH /api/segments/{id}` — set `duration` (seconds), `prompt`, `mirror`,
-  or `clip` (a content-addressed filename in `clips/`)
+  or `clip` (an absolute file path, stored content-addressed like insert's, or
+  a filename already in `clips/`)
 - `DELETE /api/segments/{id}`, `POST /api/segments/{id}/duplicate`
 
 Edits mutate the same in-memory plan the UI uses and are saved to
