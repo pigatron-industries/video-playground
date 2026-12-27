@@ -253,6 +253,53 @@ def test_corrupt_final_is_deleted_not_cached(tmp_path: Path, monkeypatch) -> Non
     assert not (tmp_path / 'final.key').exists()
 
 
+# --- clip-less segments render as black -----------------------------------------
+
+def test_clipless_segment_exports_as_black_piece(tmp_path: Path, monkeypatch) -> None:
+    """A segment without a finished clip (empty placeholder / queued render) no
+    longer blocks the export: it contributes a black piece of its own duration,
+    spliced in place so the timeline keeps its shape."""
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls, sizes={'a.mp4': (1920, 1080)})
+    monkeypatch.setattr(render_mod, 'project_dir', lambda: tmp_path)
+    plan = _plan([_seg(clip='a'), _seg(seconds=1.5, status='empty', clip=None),
+                  _seg(clip='b')])
+
+    out = render_mod.concat_segments(plan)
+    assert out == tmp_path / 'final.mp4'
+
+    # Three pieces (the black one included) + the splice.
+    assert len(calls) == 4
+    black_calls = [c for c in calls if 'color=c=black' in ' '.join(c)]
+    assert len(black_calls) == 1
+    # The black piece is sized to the export box (largest dimensions seen:
+    # 1920 wide x 1080 tall) and lasts the segment's duration.
+    black_cmd = ' '.join(black_calls[0])
+    assert 'color=c=black:s=1920x1080' in black_cmd
+    assert 'd=1.500' in black_cmd
+
+    pieces_dir = tmp_path / 'renders' / 'final' / 'pieces'
+    assert len(list(pieces_dir.glob('*.mp4'))) == 3
+
+
+def test_clipless_segment_in_uniform_track_forces_pieces(tmp_path: Path, monkeypatch) -> None:
+    """Even when every real clip shares one size, a single clip-less segment
+    pushes the export onto the cached-pieces path (the stream-copy splice has no
+    way to represent black)."""
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls, sizes={'a.mp4': (1920, 1080),
+                                                      'b.mp4': (1920, 1080)})
+    monkeypatch.setattr(render_mod, 'project_dir', lambda: tmp_path)
+    plan = _plan([_seg(clip='a'), _seg(seconds=1.0, status='queued', clip=None),
+                  _seg(clip='b')])
+
+    render_mod.concat_segments(plan)
+    # Three piece renders + splice — no direct source splice.
+    assert len(calls) == 4
+    assert not any(_is_copy_splice(c) and '/fake/project/clips/' in ' '.join(c)
+                   for c in calls)
+
+
 # --- multi-slot composited export ----------------------------------------------
 
 def _two_track_plan() -> RenderPlan:

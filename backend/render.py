@@ -153,8 +153,9 @@ def _final_key(sources: list[str | None], sizes: list[tuple[int, int] | None],
     box they're fitted to and the audio bed's clip identities + lengths. Recorded
     beside final.mp4 as a .key sidecar, so an unchanged plan (picture *and* sound)
     makes Render a no-op."""
-    width = max((w for w, _ in sizes if w), default=768)
-    height = max((h for _, h in sizes if h), default=448)
+    known_sizes = [s for s in sizes if s is not None]
+    width = max((w for w, _ in known_sizes), default=768)
+    height = max((h for _, h in known_sizes), default=448)
     material = {"sources": [[Path(p).name if p else None, round(d, 3)]
                             for p, d in zip(sources, durations)],
                 "w": _even(width), "h": _even(height),
