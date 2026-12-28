@@ -10,11 +10,31 @@ path the user picks.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
 from nicegui import ui
+
+# The folder of the most recent save is remembered in the browser's
+# localStorage (per browser, survives server restarts) so later "Save as"
+# dialogs start there instead of jumping back to the project folder. A
+# module-level copy acts as a fallback when the browser can't be reached.
+_STORAGE_KEY = "video-playground:last-save-dir"
+_last_save_dir: Path | None = None
+
+
+async def _remembered_save_dir() -> Path | None:
+    """Return the last save folder from browser storage, if it still exists."""
+    try:
+        value = await ui.run_javascript(f'localStorage.getItem("{_STORAGE_KEY}")', timeout=2.0)
+    except Exception:  # noqa: BLE001 — no client connection or script error
+        return _last_save_dir
+    if not value:
+        return _last_save_dir
+    path = Path(value).expanduser()
+    return path if path.is_dir() else None
 
 
 def _resolve_start(path: str) -> Path:
@@ -73,7 +93,11 @@ async def pick_path(
     Returns the chosen absolute path, or ``None`` if the user cancels.
     """
     result: asyncio.Future[str | None] = asyncio.get_event_loop().create_future()
-    current = {"path": _resolve_start(start_path)}
+    if mode == "save":
+        initial = await _remembered_save_dir() or _resolve_start(start_path)
+    else:
+        initial = _resolve_start(start_path)
+    current = {"path": initial}
     normalized_extensions = _normalize_extensions(extensions)
 
     dialog = ui.dialog()
@@ -122,6 +146,15 @@ async def pick_path(
         render()
 
         def finish(value: str | None) -> None:
+            global _last_save_dir
+            if value and mode == "save":
+                # Remember where this save went for next time — in the browser's
+                # localStorage (fire-and-forget) and as a local fallback.
+                parent = Path(value).parent
+                _last_save_dir = parent
+                ui.run_javascript(
+                    f'localStorage.setItem("{_STORAGE_KEY}", {json.dumps(str(parent))})'
+                )
             if not result.done():
                 result.set_result(value)
             dialog.close()
@@ -198,6 +231,8 @@ async def pick_save_path(start_path: str = "", default_name: str = "") -> str | 
     """Open a dialog to browse folders and type a file name to save as.
 
     Returns ``<browsed folder>/<filename>`` (the file need not exist yet), or
-    ``None`` if the user cancels.
+    ``None`` if the user cancels. The dialog starts in the folder of the most
+    recent save, remembered in the browser's localStorage; ``start_path`` is
+    only used when nothing has been saved from this browser before.
     """
     return await pick_path(start_path, mode="save", default_name=default_name)

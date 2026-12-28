@@ -95,18 +95,20 @@ layout into a single mp4 (`backend/render.py`) — incrementally, so an edit onl
 re-encodes what actually changed:
 
 1. **Pieces** — each segment is rendered once into a normalized clip cached under
-   `renders/tracks/pieces/<content-key>.mp4` (trim → fixed frame rate →
-   full-height fit to the track's size, mirror baked in; clip-less segments are
-   black). Untouched segments never re-encode.
+   `renders/tracks/pieces/<content-key>.mp4` (trim → fixed frame rate → cover fit
+   to the track's size, mirror baked in; clip-less segments are black). Untouched
+   segments never re-encode.
 2. **Strips** — each track's strip (`renders/tracks/track-<n>.mp4`) is a
    stream-copy concat of its cached pieces: no re-encode, so editing one segment
    costs one small piece render instead of the whole track.
 3. **Chunks** — the timeline is cut into windows at every segment boundary across
-   the visible tracks; each window is rendered once (strips trimmed to it, fitted
-   into their cells, mirror slots flipped, shorter tracks frozen onto their last
-   frame) and cached under `renders/composite/<content-key>.mp4`. A window's key
-   covers its bounds plus the segments overlapping it — that's what marks a
-   portion of the timeline stale: only windows whose content changed re-render.
+   the visible tracks; each window is rendered once (strips trimmed to it, cover-
+   fitted into their cells so narrow clips scale up and crop top/bottom instead of
+   leaving black side bars, a 1px black divider between adjacent slots, mirror
+   slots flipped, shorter tracks frozen onto their last frame) and cached under
+   `renders/composite/<content-key>.mp4`. A window's key covers its bounds plus
+   the segments overlapping it — that's what marks a portion of the timeline
+   stale: only windows whose content changed re-render.
 4. **Splice** — `composite.mp4` is a stream-copy concat of the chunks, keeping
    its fixed name and `.key` sidecar (the whole-plan key), so "the file exists
    with this sidecar" means "it's fresh". Pieces/chunks no longer referenced by

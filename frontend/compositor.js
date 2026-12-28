@@ -74,13 +74,14 @@ export default {
                   color:#55555e;font-size:13px">
         Open a project to preview it here.
       </div>
-      <div v-else style="flex:1;display:flex;min-height:0;gap:2px;padding:6px">
+      <div v-else style="flex:1;display:flex;min-height:0;gap:1px;padding:6px;
+                         background:#000">
         <div v-for="(slot, i) in slotList" :key="i"
              style="position:relative;flex:1 1 0;min-width:0;display:flex;
                     background:#000;border-radius:4px;overflow:hidden">
           <video ref="videos" muted playsinline preload="auto"
                  @loadedmetadata="onMeta"
-                 :style="{width:'100%',height:'100%',objectFit:'contain',
+                 :style="{width:'100%',height:'100%',objectFit:'cover',
                           transform: flips[i] ? 'scaleX(-1)' : 'none'}"></video>
           <div v-if="overlays[i]"
                style="position:absolute;inset:0;display:flex;align-items:center;

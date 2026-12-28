@@ -10,6 +10,7 @@ Run with pytest from the project root:
 """
 
 import os
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,9 +21,23 @@ from backend.models import DEFAULT_FPS, RenderPlan, Segment, Track
 from frontend.app import rendered_composite_slots
 
 
+# Fake clips live in a real (writable) directory: the piece renderer treats a
+# recorded clip that's gone from disk as black, so without files here every
+# 'done' segment would render as a color source instead of its own filter chain.
+# Content is irrelevant — only existence matters (and keys use file names).
+_FAKE_CLIPS_DIR = Path(tempfile.mkdtemp(prefix='vp-fake-clips-'))
+
+
 def _clip(name: str) -> str:
-    """A fake content-addressed clip path (the key only uses its file name)."""
-    return f'/fake/project/clips/{name}.mp4'
+    """A fake content-addressed clip path (the key only uses its file name).
+
+    The file is created right away: the piece renderer checks the disk before
+    invoking ffmpeg, so a 'done' segment whose clip doesn't exist would render
+    as black instead of exercising its own filter chain."""
+    path = _FAKE_CLIPS_DIR / f'{name}.mp4'
+    if not path.exists():
+        path.write_bytes(b'fake')
+    return str(path)
 
 
 def _seg(seconds: float = 2.0, clip: str | None = 'a', status: str = 'done',
@@ -196,20 +211,21 @@ def test_cell_sizes() -> None:
     assert w % 2 == 0 and w * 3 <= 448 and h == 768
 
 
-def test_full_height_fit_rules() -> None:
-    # Every source spans the box's full height with its aspect ratio kept.
-    # Wider than the box → centre-cropped to the box width (overflow trimmed).
-    assert (render_mod._full_height_fit((1920, 1080), 448, 768)
+def test_cover_fit_rules() -> None:
+    # Every source covers the whole box with its aspect ratio kept, then gets
+    # centre-cropped to it — no black bars at the sides.
+    # Wider than the box → full-height fit, sides cropped (the old rule).
+    assert (render_mod._cover_fit((1920, 1080), 448, 768)
             == 'scale=1364:768,crop=448:768')
-    # Narrower than the box → black padding at the sides.
-    assert (render_mod._full_height_fit((540, 960), 448, 768)
-            == 'scale=432:768,pad=448:768:(ow-iw)/2:0')
+    # Narrower than the box → scaled up to span its full width, top/bottom cropped.
+    assert (render_mod._cover_fit((540, 960), 448, 768)
+            == 'scale=448:796,crop=448:768')
     # Exact fit → the crop is a no-op.
-    assert (render_mod._full_height_fit((768, 448), 768, 448)
+    assert (render_mod._cover_fit((768, 448), 768, 448)
             == 'scale=768:448,crop=768:448')
-    # Unprobeable size → letterbox fallback inside the box.
-    assert ('force_original_aspect_ratio=decrease'
-            in render_mod._full_height_fit(None, 768, 448))
+    # Unprobeable size → ffmpeg's runtime cover scale.
+    assert ('force_original_aspect_ratio=increase'
+            in render_mod._cover_fit(None, 768, 448))
 
 
 # --- ffmpeg pipeline (mocked subprocess) --------------------------------------
@@ -224,6 +240,13 @@ def _install_fake_ffmpeg(monkeypatch, calls: list[list[str]]) -> None:
         if cmd[-1] == '-':  # validation pass: report a clean decode
             return SimpleNamespace(returncode=0, stderr='')
         calls.append(cmd)
+        # Materialize file inputs (lavfi color sources excluded) so the piece
+        # renderer's missing-clip fallback doesn't kick in for 'done' segments.
+        for i, arg in enumerate(cmd[:-1]):
+            if arg == '-i' and not cmd[i + 1].startswith('color='):
+                src = Path(cmd[i + 1])
+                src.parent.mkdir(parents=True, exist_ok=True)
+                src.write_bytes(b'fake')
         out = Path(cmd[-1])
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(b'fake')
@@ -292,8 +315,11 @@ def test_render_composite_pieces_strips_chunks_and_splice(tmp_path: Path, monkey
     assert 'tpad' not in chains['0:v'] and 'tpad' not in chains['1:v']
     # Full-height cells — halves of the project frame for two tracks. The strips
     # probe as 768x448, so fitting them to the 384x448 cell scales to full
-    # height (768 wide) and centre-crops the overflow.
+    # height (768 wide) and centre-crops the overflow. Every slot but the last
+    # carries a 1px black divider on its right edge.
     assert 'scale=768:448,crop=384:448' in chains['0:v']
+    assert 'drawbox=x=iw-1:y=0:w=1:h=ih:color=black:t=fill' in chains['0:v']
+    assert 'drawbox' not in chains['1:v']
     assert 'hstack=inputs=2[out]' in chunk_calls[0][chunk_calls[0].index('-filter_complex') + 1]
 
     # Second window (2,5): the left track ended at 2s — frozen onto its last
@@ -329,6 +355,9 @@ def test_render_composite_mirror_flips_left_strip(tmp_path: Path, monkeypatch) -
     chains = _filter_chains(fc)
     assert 'hflip' in chains['2:v']
     assert 'hflip' not in chains['0:v'] and 'hflip' not in chains['1:v']
+    # Dividers between the three slots; the mirrored (last) slot has none.
+    assert 'drawbox' in chains['0:v'] and 'drawbox' in chains['1:v']
+    assert 'drawbox' not in chains['2:v']
     assert 'hstack=inputs=3[out]' in fc
 
 
@@ -371,7 +400,7 @@ def test_clipless_segment_becomes_a_black_piece(tmp_path: Path, monkeypatch) -> 
     assert '-c' in strip and 'copy' in strip
 
 
-def test_strip_fits_mixed_aspect_clips_to_full_height(tmp_path: Path, monkeypatch) -> None:
+def test_strip_cover_fits_mixed_aspect_clips(tmp_path: Path, monkeypatch) -> None:
     calls: list[list[str]] = []
     _install_fake_ffmpeg(monkeypatch, calls)
     # A landscape clip and a portrait clip on one track.
@@ -382,10 +411,11 @@ def test_strip_fits_mixed_aspect_clips_to_full_height(tmp_path: Path, monkeypatc
     render_mod.render_composite(plan, base_dir=tmp_path)
     piece_calls = [c for c in calls if '-vf' in c]
     # The track box is the largest clip size seen (1920x1920); both segments
-    # span its full height — the wide one centre-cropped, the tall one padded.
+    # cover it — the wide one keeps its height and loses its sides, the tall one
+    # scales up to the full width and loses its top/bottom. No black padding.
     vfs = [c[c.index('-vf') + 1] for c in piece_calls]
     assert any('scale=3412:1920,crop=1920:1920' in vf for vf in vfs)
-    assert any('scale=1080:1920,pad=1920:1920:(ow-iw)/2:0' in vf for vf in vfs)
+    assert any('scale=1920:3412,crop=1920:1920' in vf for vf in vfs)
 
 
 def test_render_composite_mirror_right_keeps_slot_flip(tmp_path: Path, monkeypatch) -> None:

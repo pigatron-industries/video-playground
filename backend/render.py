@@ -422,20 +422,20 @@ def _mux_audio_bed(video_path: Path, audio_items: list[tuple[str, float, float]]
 #
 #   1. pieces    — every segment is rendered once into a normalized clip cached
 #                  under renders/tracks/pieces/<content-key>.mp4 (trim → fixed
-#                  frame rate → full-height fit to the track's size, mirror
-#                  baked in; clip-less segments render as black).
+#                  frame rate → cover fit to the track's size, mirror baked in;
+#                  clip-less segments render as black).
 #   2. strips    — each track's strip is a stream-copy concat of its cached
 #                  pieces (renders/tracks/track-<n>.mp4): no re-encode, so an
 #                  edited segment costs one small piece render, not the whole
 #                  track.
 #   3. chunks    — the composite timeline is cut into windows at every segment
 #                  boundary across the visible tracks; each window [a,b) is
-#                  rendered once (strips trimmed to the window, fitted into
-#                  their cells, flipped/padded as needed) and cached under
-#                  renders/composite/<content-key>.mp4. A window's key covers
-#                  its bounds plus the segments overlapping it, so untouched
-#                  windows reuse their chunk byte-for-byte — that is the
-#                  "stale portion" of the timeline: exactly the windows whose
+#                  rendered once (strips trimmed to the window, cover-fitted into
+#                  their cells with a 1px divider between them, flipped/padded as
+#                  needed) and cached under renders/composite/<content-key>.mp4. A
+#                  window's key covers its bounds plus the segments overlapping it,
+#                  so untouched windows reuse their chunk byte-for-byte — that is
+#                  the "stale portion" of the timeline: exactly the windows whose
 #                  key changed since the last render.
 #   4. splice    — composite.mp4 is a stream-copy concat of the chunks in order,
 #                  keeping its fixed name and .key sidecar contract (the whole-
@@ -462,7 +462,7 @@ FINAL_CRF = "21"
 # the pixel layout changes in a way the segment list doesn't capture (e.g. the
 # switch from letterboxed to full-height fitting), so caches rendered under the
 # old rules invalidate themselves instead of being served stale.
-_FIT_FORMAT = "full-height-2"  # v2: fps-before-trim piece filter order (fixes accumulating drift)
+_FIT_FORMAT = "cover-3"  # v3: cover fit (narrow clips scale up, crop top/bottom) + 1px dividers between cells
 
 # Process-wide locks keyed by output path. NiceGUI runs one page instance per
 # browser tab, so every open tab schedules its own composite renders — without
@@ -553,23 +553,28 @@ def _even(n: float) -> int:
     return max(2, int(n) - int(n) % 2)
 
 
-def _full_height_fit(size: tuple[int, int] | None, width: int, height: int) -> str:
-    """ffmpeg scale/crop/pad chain fitting a source of ``size`` into a
-    ``width``×``height`` box at *full height*, aspect ratio kept.
+def _cover_fit(size: tuple[int, int] | None, width: int, height: int) -> str:
+    """ffmpeg scale/crop chain fitting a source of ``size`` into a
+    ``width``×``height`` box by *covering* it, aspect ratio kept.
 
-    The source is scaled to exactly ``height`` tall; if that makes it wider than
-    the box it's centre-cropped to ``width`` (the overflow is trimmed at the
-    edges), otherwise it's padded with black at the sides — so the picture always
-    spans the full height of its cell. A source whose size couldn't be probed
-    falls back to letterboxing inside the box."""
+    The source is scaled so both dimensions are at least the box's, then
+    centre-cropped to exactly the box — the picture always fills its cell with no
+    black bars. Sources wider than the box keep the full-height fit (scaled to
+    ``height``, sides cropped); narrower ones are scaled up until they span the
+    full width and lose their top/bottom edges instead. A source whose size
+    couldn't be probed falls back to ffmpeg's runtime cover scale."""
     if size is None:
-        return (f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2")
+        return (f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+                f"crop={width}:{height}")
     w0, h0 = size
-    scaled_w = _even(round(height * w0 / h0))
-    if scaled_w >= width:
+    if height * w0 > width * h0:
+        # Wider than the box → full-height fit, centre-crop the sides.
+        scaled_w = _even(round(height * w0 / h0))
         return f"scale={scaled_w}:{height},crop={width}:{height}"
-    return f"scale={scaled_w}:{height},pad={width}:{height}:(ow-iw)/2:0"
+    # Narrower than (or exactly as wide as) the box → match its width and crop
+    # top/bottom, so the picture spans the cell instead of padding at the sides.
+    scaled_h = _even(round(width * h0 / w0))
+    return f"scale={width}:{scaled_h},crop={width}:{height}"
 
 
 def slot_cell_size(width: int, height: int, n_slots: int) -> tuple[int, int]:
@@ -729,9 +734,9 @@ def _segment_piece_key(seg: Segment, width: int, height: int) -> str:
 def render_segment_piece(seg: Segment, width: int, height: int, out_path: Path) -> Path:
     """Render one segment as a standalone normalized clip: trimmed to its slot's
     length — starting at the segment's clip offset within the file — at the fixed
-    frame rate, fitted full-height into ``width``×``height`` (aspect kept; wider
-    sources centre-cropped, narrower ones padded), with the per-segment mirror
-    flag baked in. A clip-less segment contributes a black color source of its own
+    frame rate, cover-fitted into ``width``×``height`` (aspect kept; wider sources
+    are centre-cropped at the sides, narrower ones scaled up and cropped top/bottom),
+    with the per-segment mirror flag baked in. A clip-less segment contributes a black color source of its own
     duration instead."""
     dur = round(seg.duration_seconds, 3)
     off = round(seg.clip_offset_frames / seg.fps if seg.fps else 0.0, 3)
@@ -754,7 +759,7 @@ def render_segment_piece(seg: Segment, width: int, height: int, out_path: Path) 
         args += ["-i", str(seg.output_path),
                  "-vf", (f"fps={DEFAULT_FPS:g},"
                          f"trim={span},setpts=PTS-STARTPTS,"
-                         f"{_full_height_fit(size, width, height)},"
+                          f"{_cover_fit(size, width, height)},"
                          f"setsar=1{flip},format=yuv420p")]
     else:
         args += ["-f", "lavfi", "-i",
@@ -799,10 +804,10 @@ def render_track_strip(track: Track, out_path: Path) -> Path:
     """Assemble one track's concat strip from its cached per-segment pieces.
 
     Each segment is first rendered (once per content key) into a normalized piece
-    under renders/tracks/pieces/ — trim → fixed frame rate → full-height fit to
-    the track's size, mirror baked in; clip-less segments render as black. The
-    strip itself is then a stream-copy concat of those pieces: an edit re-encodes
-    only the segments that changed instead of the whole track."""
+    under renders/tracks/pieces/ — trim → fixed frame rate → cover fit to the
+    track's size, mirror baked in; clip-less segments render as black. The strip
+    itself is then a stream-copy concat of those pieces: an edit re-encodes only
+    the segments that changed instead of the whole track."""
     width, height = _track_piece_dims(track)
     pieces_dir = out_path.parent / "pieces"  # renders/tracks/pieces/
     pieces_dir.mkdir(parents=True, exist_ok=True)
@@ -872,13 +877,14 @@ def render_composite_chunk(plan: RenderPlan, layout: list[dict],
                            a: float, b: float, out_path: Path) -> Path:
     """Render one time window [a, b) of the composite.
 
-    Each slot's strip is trimmed to the window and fitted full-height into its
-    cell (same rule as the strip stage), mirror slots flipped, and tracks shorter
-    than the window frozen onto their last frame via tpad — including a track that
-    ended before the window even starts, which shows its final frame throughout.
-    Every chunk is encoded with identical settings (resolution, codec, keyframe
-    interval) so the chunks stay concat-compatible for the stream-copy splice into
-    composite.mp4."""
+    Each slot's strip is trimmed to the window and cover-fitted into its cell
+    (same rule as the piece stage), mirror slots flipped, a 1px black divider
+    painted on the right edge of every slot but the last so adjacent tracks stay
+    visually separated, and tracks shorter than the window frozen onto their last
+    frame via tpad — including a track that ended before the window even starts,
+    which shows its final frame throughout. Every chunk is encoded with identical
+    settings (resolution, codec, keyframe interval) so the chunks stay
+    concat-compatible for the stream-copy splice into composite.mp4."""
     cell_w, cell_h = slot_cell_size(plan.width, plan.height, len(layout))
     parts = []
     labels = []
@@ -890,10 +896,15 @@ def render_composite_chunk(plan: RenderPlan, layout: list[dict],
         flip = ",hflip" if slot["mirror"] else ""
         tpad_pre = (f"tpad=stop_mode=clone:stop_duration={pre:.3f},"
                     if pre > 1e-6 else "")
+        # A 1px black line on the right edge of every slot but the last marks
+        # each boundary between adjacent tracks (the mirror-right slot is always
+        # last, so its flipped copy needs no divider of its own).
+        divider = ("" if i == len(layout) - 1
+                   else ",drawbox=x=iw-1:y=0:w=1:h=ih:color=black:t=fill")
         parts.append(
             f"[{i}:v]{tpad_pre}trim=start={a:.3f}:end={b:.3f},"
-            f"setpts=PTS-STARTPTS,{_full_height_fit(sizes[i], cell_w, cell_h)},"
-            f"setsar=1{flip}[s{i}]")
+            f"setpts=PTS-STARTPTS,{_cover_fit(sizes[i], cell_w, cell_h)},"
+            f"setsar=1{divider}{flip}[s{i}]")
         labels.append(f"[s{i}]")
     if len(layout) > 1:
         parts.append("".join(labels) + f"hstack=inputs={len(layout)}[out]")
