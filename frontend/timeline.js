@@ -385,12 +385,25 @@ export default {
       const c = this.$refs.canvas;
       const w = this.$refs.wrap;
       if (!c || !w) return;
-      c.width = Math.max(w.clientWidth, this.timeToX(this.maxTotal() + TAIL_PAD) + LEFT);
+      const newW = Math.max(w.clientWidth, this.timeToX(this.maxTotal() + TAIL_PAD) + LEFT);
       const rows = this.visRows();
       // Height fits the visible rows plus a bottom margin (mirrored by
       // timeline.timeline_height on the Python side).
-      c.height = rows.length ? rows[rows.length - 1].top + SEG_H + 40 : SEG_TOP;
-      this.invalidate();  // canvas resized — the cached layer must be re-rendered
+      const newH = rows.length ? rows[rows.length - 1].top + SEG_H + 40 : SEG_TOP;
+      // Assigning canvas width/height resets the bitmap even when the value is
+      // unchanged — during an edge-resize drag (which calls this on every
+      // mousemove) that cleared the whole timeline each move, leaving blank or
+      // half-drawn frames until the coalesced redraw timer fired: visible
+      // flicker. Only touch the dimensions when they actually change, and
+      // repaint synchronously in the same event so no empty frame is painted.
+      if (c.width !== newW || c.height !== newH) {
+        c.width = newW;
+        c.height = newH;
+        this._bgDirty = true;  // cached layer no longer matches — re-render it
+        this.draw();           // synchronous: the cleared surface is refilled now
+      } else {
+        this.invalidate();     // size unchanged — coalesced repaint is enough
+      }
     },
 
     // The right edge of a segment within EDGE_TOL of x (inside that row's band).
