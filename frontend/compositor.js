@@ -2,10 +2,11 @@
 // `Element, component='compositor.js'`).
 //
 // Python owns the plan; this widget owns playback. Props in: slots ([{label,
-// mirror, segments:[{id, duration, url, status, mirror}]})] — one slot per
+// mirror, segments:[{id, duration, url, status, mirror, clipStart}]})] — one slot per
 // visible track in display order (left / main / right thirds), each segment
-// carrying its clip URL (null until rendered), render status and per-segment
-// mirror flag; audio is the soundtrack payload ({segments:[...]} | null) for
+// carrying its clip URL (null until rendered), render status, per-segment
+// mirror flag and clipStart (seconds into the clip file where playback starts;
+// 0/absent plays from the top); audio is the soundtrack payload ({segments:[...]} | null) for
 // the hidden <audio> element; cursor is an external
 // seek target {t, seq} — seq makes every push distinct so re-seeking to the
 // same time still lands. Events out: 'tick' ({t}) while playing, so app.py can
@@ -252,15 +253,18 @@ export default {
           return;
         }
         overlays.push(null);
+        // Where playback starts within the clip file (its per-segment offset),
+        // added to the position inside this segment on the timeline.
+        const base = Number(target.clipStart) || 0;
         if (v._curSrc !== target.url) {
           // Boundary crossed (or a fresh clip): swap src and seek once the new
           // file's metadata lands.
           v.setAttribute('src', target.url);
           v._curSrc = target.url;
-          v._pendingSeek = Math.max(0, Math.min(target.offset, target.duration));
+          v._pendingSeek = Math.max(0, Math.min(base + target.offset, target.duration));
           v.load();
         } else {
-          const want = Math.max(0, Math.min(target.offset, target.duration));
+          const want = Math.max(0, Math.min(base + target.offset, target.duration));
           if (hard || Math.abs(v.currentTime - want) > SEEK_EPS) {
             if (v.readyState >= 1) v.currentTime = want;
             else v._pendingSeek = want;
@@ -326,15 +330,18 @@ export default {
         return;
       }
       if (!target.url) { this.blank(a); return; }  // no clip yet — silence
+      // Same clip-offset rule as the video slots: start inside the file at the
+      // segment's offset plus its position on the timeline.
+      const base = Number(target.clipStart) || 0;
       if (a._curSrc !== target.url) {
         // Boundary crossed (or a fresh clip): swap src and seek once the new
         // file's metadata lands.
         a.setAttribute('src', target.url);
         a._curSrc = target.url;
-        a._pendingSeek = Math.max(0, Math.min(target.offset, target.duration));
+        a._pendingSeek = Math.max(0, Math.min(base + target.offset, target.duration));
         a.load();
       } else {
-        const want = Math.max(0, Math.min(target.offset, target.duration));
+        const want = Math.max(0, Math.min(base + target.offset, target.duration));
         if (hard || Math.abs(a.currentTime - want) > SEEK_EPS) {
           if (a.readyState >= 1) a.currentTime = want;
           else a._pendingSeek = want;

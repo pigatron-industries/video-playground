@@ -88,7 +88,7 @@ def test_unchanged_plan_makes_render_a_noop(tmp_path: Path, monkeypatch) -> None
     segs = plan.tracks[0].segments
     assert (tmp_path / 'final.key').read_text() == render_mod._final_key(
         [s.output_path for s in segs], [(768, 448)] * 2,
-        [s.duration_seconds for s in segs], [])
+        [s.duration_seconds for s in segs], [0.0] * 2, [])
 
 
 def test_audio_edit_invalidates_the_key(tmp_path: Path, monkeypatch) -> None:

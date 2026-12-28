@@ -508,7 +508,7 @@ def test_audio_bed_uses_a_fixed_name(tmp_path: Path, monkeypatch) -> None:
     (tmp_path / 'renders').mkdir(parents=True)
     # The bed lands in the active project's renders/ — point that at tmp_path.
     monkeypatch.setattr(render_mod, 'project_dir', lambda: tmp_path)
-    items = [(_clip('a'), 2.0)]
+    items = [(_clip('a'), 2.0, 0.0)]
 
     render_mod._mux_audio_bed(tmp_path / 'final.mp4', items)
 

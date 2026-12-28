@@ -1,7 +1,8 @@
 // Timeline widget for NiceGUI (loaded via `Element, component='timeline.js'`).
 //
-// Python owns the state. Props in: tracks ([{segments: [{id, duration}], hidden}]) —
-// one row per track, each an ordered list of segments laid end to end from t=0
+// Python owns the state. Props in: tracks ([{segments: [{id, duration, clipDur,
+// clipOff}], hidden}]) — one row per track, each an ordered list of segments laid
+// end to end from t=0
 // *within that row*; hidden rows (e.g. the right track while mirroring) stay in
 // the array so event track indices keep pointing at the right plan track.
 // segmentStatus / segmentPrompts / segmentThumbs are flat maps keyed by segment
@@ -98,7 +99,7 @@ export default {
   `,
 
   props: {
-    tracks:         { type: Array,  default: () => [] },   // [{segments:[{id,duration}], hidden}]
+    tracks:         { type: Array,  default: () => [] },   // [{segments:[{id,duration,clipDur,clipOff}], hidden}]
     segmentStatus:  { type: Object, default: () => ({}) }, // segment id -> status
     segmentPrompts: { type: Object, default: () => ({}) }, // segment id -> has prompt
     segmentThumbs:  { type: Object, default: () => ({}) }, // segment id -> clip URL (thumbnail)
@@ -189,7 +190,12 @@ export default {
         if (this.resizeId !== null) return;
         const next = v.map(t => ({
           hidden: !!t.hidden,
-          segments: t.segments.map(s => ({ id: s.id, duration: s.duration })),
+          // clipDur/clipOff (seconds) describe the segment's clip content — its
+          // length and where playback starts within it. Kept on the local copy so
+          // an edge-resize can cap at clipDur - clipOff (null clipDur = uncapped).
+          segments: t.segments.map(s => ({ id: s.id, duration: s.duration,
+                                           clipDur: s.clipDur != null ? s.clipDur : null,
+                                           clipOff: s.clipOff || 0 })),
         }));
         if (JSON.stringify(next) === JSON.stringify(this.trackList)) return;
         this.trackList = next;
@@ -1552,8 +1558,15 @@ export default {
           // boundaries land on the music. Snapped durations keep full precision
           // (round1 would pull them off the beat).
           const snapped = this.nearestBeat(end);
-          const dur = snapped != null ? snapped - this.resizeStart
-                                      : round1(end - this.resizeStart);
+          let dur = snapped != null ? snapped - this.resizeStart
+                                    : round1(end - this.resizeStart);
+          // Cap at the clip's remaining content — its length minus where playback
+          // starts within it (the Edit tab's offset) — so a segment never outlasts
+          // its clip and loops it. Segments without a known clip length stay
+          // uncapped; the floor keeps the cap above MIN_DURATION for tiny clips.
+          if (seg.clipDur != null) {
+            dur = Math.min(dur, seg.clipDur - seg.clipOff);
+          }
           seg.duration = Math.max(MIN_DURATION, dur);
           this.resize(); // local only — grows the canvas if needed, then redraws
         }

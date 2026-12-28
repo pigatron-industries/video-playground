@@ -147,44 +147,52 @@ def extract_audio_clip(src: Path | str) -> Path:
 
 
 def _final_key(sources: list[str | None], sizes: list[tuple[int, int] | None],
-               durations: list[float], audio_items: list[tuple[str, float]]) -> str:
+               durations: list[float], offsets: list[float],
+               audio_items: list[tuple[str, float, float]]) -> str:
     """Content key for the final export — the source clip identities in concat
-    order (``None`` for a black placeholder), their lengths, the letterbox target
-    box they're fitted to and the audio bed's clip identities + lengths. Recorded
-    beside final.mp4 as a .key sidecar, so an unchanged plan (picture *and* sound)
-    makes Render a no-op."""
+    order (``None`` for a black placeholder), their lengths and where playback
+    starts within each clip, the letterbox target box they're fitted to and the
+    audio bed's clip identities + lengths + offsets. Recorded beside final.mp4 as
+    a .key sidecar, so an unchanged plan (picture *and* sound) makes Render a
+    no-op."""
     known_sizes = [s for s in sizes if s is not None]
     width = max((w for w, _ in known_sizes), default=768)
     height = max((h for _, h in known_sizes), default=448)
-    material = {"sources": [[Path(p).name if p else None, round(d, 3)]
-                            for p, d in zip(sources, durations)],
+    material = {"sources": [[Path(p).name if p else None, round(d, 3), round(o, 3)]
+                            for p, d, o in zip(sources, durations, offsets)],
                 "w": _even(width), "h": _even(height),
-                "audio": [[Path(p).name, round(dur, 3)] for p, dur in audio_items]}
+                "audio": [[Path(p).name, round(dur, 3), round(off, 3)]
+                          for p, dur, off in audio_items]}
     return hashlib.sha256(json.dumps(material).encode("utf-8")).hexdigest()[:16]
 
 
 def _final_piece_key(clip: str | None, width: int, height: int,
-                     duration: float) -> str:
+                     duration: float, offset: float) -> str:
     """Content key for one segment's letterbox-fitted piece of the final export —
     clip identity (content-addressed name; ``None`` for a black placeholder), the
-    target box it's fitted to and its length. Pieces are cached under their key,
-    so an untouched segment never re-encodes even when its neighbours change."""
+    target box it's fitted to, its length and where playback starts within the
+    clip. Pieces are cached under their key, so an untouched segment never
+    re-encodes even when its neighbours change."""
     material = {"w": width, "h": height,
                 "clip": Path(clip).name if clip else None,
-                "dur": round(duration, 3)}
+                "dur": round(duration, 3), "off": round(offset, 3)}
     return hashlib.sha256(json.dumps(material).encode("utf-8")).hexdigest()[:16]
 
 
 def render_final_piece(src: str | None, width: int, height: int,
-                       duration: float, out_path: Path) -> Path:
+                       duration: float, offset: float, out_path: Path) -> Path:
     """Render one segment as a standalone piece of the final export: scaled to fit
     inside ``width``×``height`` keeping its aspect ratio and letterboxed with
     black padding — the same chain (and pixels) the mixed-size concat fallback has
-    always produced, just cached per segment. A clip-less segment (empty
-    placeholder, queued or failed render) contributes a black piece of its own
-    duration instead, so the export keeps the timeline's shape."""
+    always produced, just cached per segment. ``offset`` is where playback starts
+    within the clip (seconds); a clip-less segment (empty placeholder, queued or
+    failed render) contributes a black piece of its own duration instead, so the
+    export keeps the timeline's shape."""
     if src:
-        vf = (f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+        # Skip ahead into the clip when an offset is set, then play ``duration``.
+        trim = (f"trim=start={offset:.3f}:end={offset + duration:.3f},"
+                f"setpts=PTS-STARTPTS," if offset > 1e-6 else "")
+        vf = (f"{trim}scale={width}:{height}:force_original_aspect_ratio=decrease,"
               f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p")
         args = ["ffmpeg", "-y", "-i", str(src), "-vf", vf]
     else:
@@ -233,9 +241,12 @@ def concat_segments(plan: RenderPlan) -> Path:
     layout = composite_layout(plan)
 
     audio_track = plan.audio_track
-    # (clip path, segment length in seconds): each clip is trimmed to its
-    # segment's slot so an over-long upload can't bleed into the next one.
-    audio_items = ([(s.output_path, s.duration_seconds) for s in audio_track.segments]
+    # (clip path, segment length in seconds, offset into the clip): each clip is
+    # trimmed to its segment's slot — starting at the segment's clip offset — so
+    # an over-long upload can't bleed into the next one.
+    audio_items = ([(s.output_path, s.duration_seconds,
+                     s.clip_offset_frames / s.fps if s.fps else 0.0)
+                    for s in audio_track.segments]
                    if audio_track is not None else [])
 
     # Compositing path: several slots on screen -> final.mp4 is the composited
@@ -275,21 +286,27 @@ def concat_segments(plan: RenderPlan) -> Path:
     sources = [s.output_path if s.status == 'done' and s.output_path else None
                for s in video_segs]
     durations = [s.duration_seconds for s in video_segs]
+    # Where playback starts within each clip (seconds); 0 for clip-less segments.
+    offsets = [(s.clip_offset_frames / s.fps if s.fps else 0.0)
+               if s.status == 'done' and s.output_path else 0.0
+               for s in video_segs]
 
     # The concat demuxer's stream-copy mode needs identical video parameters on
     # every input. Uploaded/generated clips can differ in size, so probe first:
     # uniform sizes keep the fast copy path; mixed sizes (or any clip-less
     # segment) fall back to cached letterboxed pieces at the largest dimensions
     # seen, which never distorts any clip (a clip whose size can't be read is
-    # ignored when sizing the box).
+    # ignored when sizing the box). A clip offset also rules out the copy path —
+    # stream-copy splices whole files and can't trim into one.
     sizes = [probe_video_size(p) if p else None for p in sources]
     known = [s for s in sizes if s is not None]
     uniform = (not any(s is None for s in sources) and bool(known)
-               and len(known) == len(sizes) and len(set(sizes)) == 1)
+               and len(known) == len(sizes) and len(set(sizes)) == 1
+               and not any(offsets))
     width = _even(max(w for w, _ in known)) if known else 768
     height = _even(max(h for _, h in known)) if known else 448
 
-    key = _final_key(sources, sizes, durations, audio_items)
+    key = _final_key(sources, sizes, durations, offsets, audio_items)
     with _path_lock(final_path):
         # An existing final.mp4 only counts as fresh when its sidecar records
         # this exact plan's key — picture order and soundtrack included.
@@ -304,13 +321,13 @@ def concat_segments(plan: RenderPlan) -> Path:
         else:
             pieces_dir.mkdir(parents=True, exist_ok=True)
             piece_paths: list[Path] = []
-            for src, dur in zip(sources, durations):
-                ppath = pieces_dir / f"{_final_piece_key(src, width, height, dur)}.mp4"
+            for src, dur, off in zip(sources, durations, offsets):
+                ppath = pieces_dir / f"{_final_piece_key(src, width, height, dur, off)}.mp4"
                 with _path_lock(ppath):
                     # Content-addressed name: an existing file is by definition
                     # the right content (and complete — writes are atomic).
                     if not ppath.exists():
-                        render_final_piece(src, width, height, dur, ppath)
+                        render_final_piece(src, width, height, dur, off, ppath)
                 piece_paths.append(ppath)
             _copy_concat(piece_paths, final_path)
 
@@ -330,8 +347,8 @@ def concat_segments(plan: RenderPlan) -> Path:
     # Garbage collection — pieces are content-addressed, so old keys linger as
     # orphans once the plan moves on; drop everything this export no longer uses
     # (the uniform path has none, so switching back to uniform sizes sweeps them).
-    keep_pieces = ({f"{_final_piece_key(p, width, height, d)}.mp4"
-                    for p, d in zip(sources, durations)}
+    keep_pieces = ({f"{_final_piece_key(p, width, height, d, o)}.mp4"
+                    for p, d, o in zip(sources, durations, offsets)}
                    if not uniform else set())
     if pieces_dir.exists():
         for pfile in pieces_dir.glob("*.mp4"):
@@ -340,37 +357,40 @@ def concat_segments(plan: RenderPlan) -> Path:
     return final_path
 
 
-def _audio_strip_key(items: list[tuple[str, float]]) -> str:
-    """Content key for an audio bed — the clip identities, their order and the
-    lengths they're trimmed to (a resized segment changes the bed)."""
-    material = [[Path(p).name, round(dur, 3)] for p, dur in items]
+def _audio_strip_key(items: list[tuple[str, float, float]]) -> str:
+    """Content key for an audio bed — the clip identities, their order, the
+    lengths they're trimmed to and where playback starts within each (a resized
+    or re-offset segment changes the bed)."""
+    material = [[Path(p).name, round(dur, 3), round(off, 3)] for p, dur, off in items]
     return hashlib.sha256(json.dumps(material).encode("utf-8")).hexdigest()[:16]
 
 
-def _mux_audio_bed(video_path: Path, audio_items: list[tuple[str, float]]) -> None:
+def _mux_audio_bed(video_path: Path, audio_items: list[tuple[str, float, float]]) -> None:
     """Concatenate the audio track's clips into one bed and mux it onto
     ``video_path``.
 
-    Each clip is trimmed to its segment's length so the bed lines up with the
-    picture timeline; inputs are resampled to a common rate before concatenation
-    because uploaded clips can differ in codec/sample layout. The bed is cached
-    under a fixed renders/audio.m4a name (its .key sidecar records the clip
-    identities + lengths it was built from), so an unchanged audio track isn't
-    re-encoded on every concat and edited tracks overwrite the old bed instead
-    of leaving orphans; -shortest trims whichever of picture/sound runs longer."""
+    Each clip is trimmed to its segment's length — starting at the segment's clip
+    offset — so the bed lines up with the picture timeline; inputs are resampled
+    to a common rate before concatenation because uploaded clips can differ in
+    codec/sample layout. The bed is cached under a fixed renders/audio.m4a name
+    (its .key sidecar records the clip identities + lengths + offsets it was built
+    from), so an unchanged audio track isn't re-encoded on every concat and edited
+    tracks overwrite the old bed instead of leaving orphans; -shortest trims
+    whichever of picture/sound runs longer."""
     root = project_dir()
     bed_path = root / "renders" / "audio.m4a"
     key = _audio_strip_key(audio_items)
     with _path_lock(bed_path):
         if not _sidecar_matches(bed_path, key):
             parts = []
-            for i, (clip, dur) in enumerate(audio_items):
-                parts.append(f"[{i}:a]atrim=end={dur:.3f},asetpts=PTS-STARTPTS,"
+            for i, (clip, dur, off) in enumerate(audio_items):
+                start = f"start={off:.3f}:" if off > 1e-6 else ""
+                parts.append(f"[{i}:a]atrim={start}end={dur:.3f},asetpts=PTS-STARTPTS,"
                              f"aformat=sample_rates=48000:channel_layouts=stereo[a{i}]")
             parts.append("".join(f"[a{i}]" for i in range(len(audio_items)))
                          + f"concat=n={len(audio_items)}:v=0:a=1[out]")
             args = ["ffmpeg", "-y"]
-            for clip, _dur in audio_items:
+            for clip, _dur, _off in audio_items:
                 args += ["-i", str(clip)]
             args += ["-filter_complex", ";".join(parts), "-map", "[out]",
                      "-c:a", "aac", "-b:a", "192k"]
@@ -634,7 +654,8 @@ def composite_key(plan: RenderPlan | None) -> str | None:
         "slots": [
             {"track": s["track"], "mirror": s["mirror"],
              "segs": [[Path(seg.output_path).name if seg.output_path else None,
-                       round(seg.duration_seconds, 3), bool(seg.mirror)]
+                       round(seg.duration_seconds, 3), bool(seg.mirror),
+                       round(seg.clip_offset_frames / seg.fps if seg.fps else 0.0, 3)]
                       for seg in plan.tracks[s["track"]].segments]}
             for s in layout
         ],
@@ -672,7 +693,8 @@ def _track_strip_key(track: Track) -> str:
     the existing strips instead of re-rendering them."""
     material = {"fit": _FIT_FORMAT,
                 "segs": [[Path(s.output_path).name if s.output_path else None,
-                          round(s.duration_seconds, 3), bool(s.mirror)]
+                          round(s.duration_seconds, 3), bool(s.mirror),
+                          round(s.clip_offset_frames / s.fps if s.fps else 0.0, 3)]
                          for s in track.segments]}
     return hashlib.sha256(json.dumps(material).encode("utf-8")).hexdigest()[:16]
 
@@ -694,22 +716,25 @@ def _track_piece_dims(track: Track) -> tuple[int, int]:
 def _segment_piece_key(seg: Segment, width: int, height: int) -> str:
     """Content key for one segment's normalized piece — clip identity (clips are
     content-addressed, so the file name is a content identity), trimmed duration,
-    mirror flag and the track dimensions it's fitted to. Pieces are cached under
-    their key, so an untouched segment never re-encodes even when its neighbours
-    change."""
+    mirror flag, where playback starts within the clip and the track dimensions
+    it's fitted to. Pieces are cached under their key, so an untouched segment
+    never re-encodes even when its neighbours change."""
     material = {"fit": _FIT_FORMAT, "w": width, "h": height,
                 "clip": Path(seg.output_path).name if seg.output_path else None,
-                "dur": round(seg.duration_seconds, 3), "mirror": bool(seg.mirror)}
+                "dur": round(seg.duration_seconds, 3), "mirror": bool(seg.mirror),
+                "off": round(seg.clip_offset_frames / seg.fps if seg.fps else 0.0, 3)}
     return hashlib.sha256(json.dumps(material).encode("utf-8")).hexdigest()[:16]
 
 
 def render_segment_piece(seg: Segment, width: int, height: int, out_path: Path) -> Path:
     """Render one segment as a standalone normalized clip: trimmed to its slot's
-    length, at the fixed frame rate, fitted full-height into ``width``×``height``
-    (aspect kept; wider sources centre-cropped, narrower ones padded), with the
-    per-segment mirror flag baked in. A clip-less segment contributes a black
-    color source of its own duration instead."""
+    length — starting at the segment's clip offset within the file — at the fixed
+    frame rate, fitted full-height into ``width``×``height`` (aspect kept; wider
+    sources centre-cropped, narrower ones padded), with the per-segment mirror
+    flag baked in. A clip-less segment contributes a black color source of its own
+    duration instead."""
     dur = round(seg.duration_seconds, 3)
+    off = round(seg.clip_offset_frames / seg.fps if seg.fps else 0.0, 3)
     flip = ",hflip" if seg.mirror else ""
     args = ["ffmpeg", "-y"]
     # A clip that's recorded on the segment but gone from disk (moved/renamed/
@@ -724,9 +749,11 @@ def render_segment_piece(seg: Segment, width: int, height: int, out_path: Path) 
         # a frame longer than nominal. Those errors accumulate through the strip
         # concat and drag segment cuts off the beat grid by the end of the
         # timeline. Trimming after ``fps`` lands on exact CFR boundaries instead.
+        # The clip offset rides along as the trim's start point.
+        span = f"start={off:.3f}:end={off + dur:.3f}" if off > 1e-6 else f"duration={dur}"
         args += ["-i", str(seg.output_path),
                  "-vf", (f"fps={DEFAULT_FPS:g},"
-                         f"trim=duration={dur},setpts=PTS-STARTPTS,"
+                         f"trim={span},setpts=PTS-STARTPTS,"
                          f"{_full_height_fit(size, width, height)},"
                          f"setsar=1{flip},format=yuv420p")]
     else:
@@ -830,7 +857,8 @@ def _chunk_key(plan: RenderPlan, layout: list[dict], a: float, b: float) -> str:
             end = round(t + seg.duration_seconds, 3)
             if t < b - 1e-6 and end > a + 1e-6:  # overlaps [a, b)?
                 segs.append([Path(seg.output_path).name if seg.output_path else None,
-                             round(seg.duration_seconds, 3), bool(seg.mirror)])
+                             round(seg.duration_seconds, 3), bool(seg.mirror),
+                             round(seg.clip_offset_frames / seg.fps if seg.fps else 0.0, 3)])
             t = end
         slots.append({"track": slot["track"], "mirror": slot["mirror"], "segs": segs})
     material = {"fit": _FIT_FORMAT, "a": round(a, 3), "b": round(b, 3),

@@ -97,6 +97,7 @@ class SegmentTab:
         on_mirror_toggle=None,
         on_analyze_beats=None,
         on_expand_clip=None,
+        on_clip_offset_change=None,
     ) -> None:
         self._on_prompt_change_cb = on_prompt_change
         self._on_frame_upload_cb = on_frame_upload
@@ -112,6 +113,7 @@ class SegmentTab:
         self._on_mirror_toggle_cb = on_mirror_toggle
         self._on_analyze_beats_cb = on_analyze_beats
         self._on_expand_clip_cb = on_expand_clip
+        self._on_clip_offset_change_cb = on_clip_offset_change
         self._fps = 24.0
 
         with ui.column().classes('gap-2 w-full').style(
@@ -289,6 +291,27 @@ class SegmentTab:
                                 on_change=self._emit_mirror_toggle,
                             )
 
+                        # Clip offset: where playback starts within the loaded clip
+                        # (the segment keeps its length; it just shows a later span
+                        # of the file). The slider's range is 0..(clip duration −
+                        # segment duration), set by app.py in set_segment(); hidden
+                        # while there's no video clip or nothing left to slide. The
+                        # preview below shows the frame the segment will start on —
+                        # it seeks as the slider moves (see set_clip_offset).
+                        with ui.column().classes('w-full gap-1') as self.offset_section:
+                            ui.label('Clip start offset').classes('text-caption')
+                            with ui.row().classes('items-center w-full no-wrap').style(
+                                'gap: 8px'
+                            ):
+                                self.clip_offset_slider = ui.slider(
+                                    min=0, max=10, step=0.1, value=0,
+                                ).props('dense').classes('flex-1')
+                                self.clip_offset_label = ui.label('0.0s').classes(
+                                    'text-caption'
+                                )
+                            self.offset_preview = ui.html('').classes('w-full')
+                        self.offset_section.visible = False
+
                         # Earlier takes of this segment (content-addressed, newest first) —
                         # pick one to preview it.
                         self.history_select = ui.select(
@@ -305,6 +328,9 @@ class SegmentTab:
         self.prompt_input.on_value_change(self._emit_prompt_change)
         # Setting ``history_select.value`` fires this (app.py guards on selection).
         self.history_select.on_value_change(self._emit_history_select)
+        # Dragging the offset slider fires this continuously; app.py no-ops when
+        # the frame-snapped value already matches, so loading a selection is safe.
+        self.clip_offset_slider.on_value_change(self._emit_clip_offset_change)
         self.duration_input.on_value_change(self._emit_duration_change)
         self.duration_input.on('keydown.up.prevent', lambda: self._step_duration(+1))
         self.duration_input.on('keydown.down.prevent', lambda: self._step_duration(-1))
@@ -411,6 +437,12 @@ class SegmentTab:
         if self._on_mirror_toggle_cb is not None:
             self._on_mirror_toggle_cb(bool(e.value))
 
+    def _emit_clip_offset_change(self, e) -> None:
+        # Setting clip_offset_slider.value fires this too; app.py no-ops when the
+        # frame-snapped offset already matches, so loading a selection is safe.
+        if self._on_clip_offset_change_cb is not None and e.value is not None:
+            self._on_clip_offset_change_cb(float(e.value))
+
     async def _on_analyze_beats(self) -> None:
         """Run the audio track's beat analysis (app.py's handler awaits it)."""
         if self._on_analyze_beats_cb is not None:
@@ -461,6 +493,34 @@ class SegmentTab:
             self.clip_preview.content = ''
         self.clip_preview.visible = bool(url)
 
+    def _set_offset_preview(self, url: str | None, offset: float,
+                            mirror: bool = False) -> None:
+        """Show the frame the segment will *start* on at the given clip offset —
+        the loaded clip seeked to ``offset`` seconds via the media fragment
+        (``#t=``), so no full download and no scripting needed for the initial
+        load. Mirrored segments preview flipped, like everywhere else."""
+        if url:
+            flip = 'transform:scaleX(-1);' if mirror else ''
+            self.offset_preview.content = (
+                f'<video id="vp-offset-preview" src="{url}#t={offset:.3f}" '
+                f'preload="metadata" muted playsinline '
+                f'style="width:100%; height:140px; object-fit:contain; {flip}'
+                f'background:#1a1a1e; border:1px solid #34343c"></video>'
+            )
+        else:
+            self.offset_preview.content = ''
+
+    def set_clip_offset(self, seconds: float) -> None:
+        """Reflect the (frame-snapped) clip offset in the Edit tab: update the
+        readout and seek the first-frame preview to it. The slider itself is
+        already where the user dragged it; app.py calls this after saving so the
+        preview lands on exactly the stored frame."""
+        self.clip_offset_label.text = f'{seconds:.2f}s'
+        ui.run_javascript(
+            "(() => { const v = document.getElementById('vp-offset-preview');"
+            f" if (v && v.readyState >= 1) v.currentTime = {seconds:.3f}; }})();"
+        )
+
     def set_segment(self, view: dict) -> None:
         """Show the panel and populate it from a plain ``view`` dict.
 
@@ -469,7 +529,9 @@ class SegmentTab:
         ``generate_busy``, ``history_options`` ({path: label}),
         ``show_start_copy``, ``show_end_copy``, ``duration``, ``mirror``,
         ``kind`` ('video'/'audio' — the segment's track; audio segments hide
-        the Generate tab and the mirror switch).
+        the Generate tab and the mirror switch), ``clip_offset`` (seconds into
+        the clip where playback starts) and ``clip_max_offset`` (the largest
+        offset that still fits — None/0 hides the slider).
         """
         self.panel.visible = True
 
@@ -501,6 +563,23 @@ class SegmentTab:
         self.clip_delete.visible = has_clip
         self.mirror_row.visible = not is_audio
         self.mirror_switch.value = bool(view.get('mirror'))
+        # Edit tab's clip-offset slider: only meaningful while a video clip is
+        # loaded and the clip has more media than the segment shows. Setting the
+        # value fires on_value_change; app.py no-ops when it already matches.
+        max_offset = float(view.get('clip_max_offset') or 0)
+        offset = min(float(view.get('clip_offset') or 0), max_offset)
+        show_offset = (not is_audio and bool(view.get('clip_url'))
+                       and max_offset > 1e-6)
+        self.offset_section.visible = show_offset
+        if show_offset:
+            self.clip_offset_slider.min = 0
+            self.clip_offset_slider.max = round(max_offset, 3)
+            self.clip_offset_slider.value = offset
+            self._set_offset_preview(view.get('clip_url'), offset,
+                                     bool(view.get('mirror')))
+            self.clip_offset_label.text = f'{offset:.2f}s'
+        else:
+            self.offset_preview.content = ''
         # Beat analysis only makes sense for audio segments; the full-length
         # expand works on any clip.
         self.analyze_beats_button.visible = is_audio

@@ -7,9 +7,9 @@ from backend.beats import (analyze_beats, audio_items_from_plan,
 from backend.models import OpenProjectRequest, RenderPlan, Segment
 from backend.plan_ops import (DEFAULT_DURATION, add_segment, assign_clip,
                               duplicate_segment, fill_track, remove_segment,
-                              resize_segment)
+                              resize_segment, set_clip_offset)
 from backend.queue import render_queue
-from backend.render import concat_segments
+from backend.render import concat_segments, probe_duration
 from backend.storage import (active_folder, load_plan, project_dir, resolve_clip,
                              save_clip, save_image, save_plan, set_active_folder)
 
@@ -53,6 +53,9 @@ class SegmentUpdateRequest(BaseModel):
     prompt: str | None = None
     mirror: bool | None = None
     clip: str | None = None
+    # Seconds into the clip file where playback starts (clamped so the segment's
+    # full length still fits inside the clip).
+    clip_offset: float | None = None
 
 
 def _seg_payload(seg: Segment) -> dict:
@@ -330,7 +333,8 @@ def fill_track_endpoint(track_idx: int, req: FillTrackRequest) -> dict:
 @router.patch("/projects/segments/{segment_id}")
 def update_segment(segment_id: str, req: SegmentUpdateRequest) -> dict:
     """Edit a segment: ``duration`` (seconds — later segments on its track shift
-    automatically), ``prompt`` and/or ``mirror``. Only present fields change."""
+    automatically), ``prompt``, ``mirror``, ``clip_offset`` (seconds into the clip
+    where playback starts) and/or ``clip``. Only present fields change."""
     plan = _require_project()
     seg = plan.find(segment_id)
     if seg is None:
@@ -351,6 +355,11 @@ def update_segment(segment_id: str, req: SegmentUpdateRequest) -> dict:
             raise HTTPException(404, str(exc))
         assign_clip(seg, str(save_clip(src)))
         changed = True
+    if req.clip_offset is not None:
+        # Probe the (possibly just-assigned) clip so the offset can be clamped
+        # to what fits; an unprobeable clip only floors the value at 0.
+        clip_dur = probe_duration(seg.output_path) if seg.output_path else None
+        changed = set_clip_offset(seg, req.clip_offset, clip_dur) or changed
     if changed:
         save_plan(plan)
     return {"segment": _seg_payload(plan.find(segment_id))}

@@ -32,9 +32,10 @@ from backend.models import RenderPlan, Segment
 # plan_ops functions the tools wrap; the two whose names collide with tool
 # names get underscore aliases so the wrappers can call them without recursion.
 from backend.plan_ops import (DEFAULT_DURATION, add_segment, assign_clip,
-                              remove_segment, resize_segment)
+                              remove_segment, resize_segment, set_clip_offset)
 from backend.plan_ops import duplicate_segment as _duplicate_segment_impl
 from backend.plan_ops import fill_track as _fill_track_impl
+from backend.render import probe_duration
 
 mcp = MCPServer(
     "keyframe-timeline",
@@ -171,7 +172,8 @@ def fill_track(track_idx: int, target_end: float,
 @mcp.tool()
 def update_segment(segment_id: str, duration: float | None = None,
                    prompt: str | None = None, mirror: bool | None = None,
-                   clip: str | None = None) -> dict[str, Any]:
+                   clip: str | None = None,
+                   clip_offset: float | None = None) -> dict[str, Any]:
     """Edit a segment in place; only the fields provided are changed.
 
     Args:
@@ -179,6 +181,8 @@ def update_segment(segment_id: str, duration: float | None = None,
         duration: New length in seconds (later segments on its track shift).
         prompt: Generation prompt text.
         mirror: Whether the clip plays horizontally flipped.
+        clip_offset: Seconds into the clip file where playback starts (clamped so
+            the segment's full length still fits inside the clip).
         clip: Either an absolute filesystem path (stored content-addressed in
             clips/, like insert_segment's) or a filename already in clips/ —
             either way it assigns the clip and marks the segment done, like
@@ -206,6 +210,11 @@ def update_segment(segment_id: str, duration: float | None = None,
             raise RuntimeError(str(exc))
         assign_clip(seg, str(storage.save_clip(src)))
         changed = True
+    if clip_offset is not None:
+        # Probe the (possibly just-assigned) clip so the offset can be clamped
+        # to what fits; an unprobeable clip only floors the value at 0.
+        clip_dur = probe_duration(seg.output_path) if seg.output_path else None
+        changed = set_clip_offset(seg, clip_offset, clip_dur) or changed
     if changed:
         storage.save_plan(plan)
     return _seg_dict(plan.find(segment_id))

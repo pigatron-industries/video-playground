@@ -42,6 +42,7 @@ from backend.plan_ops import (
     remove_segment,
     resnap_after_resize,
     resize_segment,
+    set_clip_offset,
     snap_track_to_beats,
 )
 from backend.queue import render_queue
@@ -217,15 +218,25 @@ def visible_track_indices(plan: RenderPlan) -> list[int]:
 
 def tracks_payload(plan: RenderPlan) -> list[dict]:
     """RenderPlan -> the timeline widget's track format: one entry per track,
-    each ``{segments: [{id, duration}], hidden, kind}``. Durations are sent as
-    *seconds* (converted from each segment's stored frame count at its own fps):
-    the canvas lays blocks out in pixels-per-second, so it needs seconds to get
-    block widths right. ``kind`` ('video'/'audio') picks the row's label."""
+    each ``{segments: [{id, duration, clipDur, clipOff}], hidden, kind}``.
+    Durations are sent as *seconds* (converted from each segment's stored frame
+    count at its own fps): the canvas lays blocks out in pixels-per-second, so
+    it needs seconds to get block widths right. ``kind`` ('video'/'audio') picks
+    the row's label. ``clipDur``/``clipOff`` describe the clip content available
+    to a segment — its clip's length and where playback starts within it (both
+    in seconds; ``clipDur`` is None when there's no clip or it can't be probed)
+    — so an edge-resize drag can cap at ``clipDur - clipOff`` instead of letting
+    the segment outlast its clip."""
     return [
         {
             'hidden': track_hidden(i, plan),
             'kind': t.kind,
-            'segments': [{'id': s.id, 'duration': s.duration_seconds} for s in t.segments],
+            'segments': [{
+                'id': s.id,
+                'duration': s.duration_seconds,
+                'clipDur': clip_duration(s),
+                'clipOff': round(s.clip_offset_frames / s.fps, 3) if s.fps else 0.0,
+            } for s in t.segments],
         }
         for i, t in enumerate(plan.tracks)
     ]
@@ -265,6 +276,38 @@ def clip_url(seg: Segment) -> str | None:
     return None
 
 
+# Clip durations probed with ffprobe, keyed by path. Clips are content-addressed
+# (immutable files), so a probe result stays valid for the process lifetime —
+# this keeps the Segment tab's offset slider from re-probing on every selection.
+_clip_duration_cache: dict[str, float] = {}
+
+
+def clip_duration(seg: Segment) -> float | None:
+    """The selected segment's current clip length in seconds (ffprobe, cached),
+    or None when it has no clip or the file can't be probed."""
+    if not seg.output_path:
+        return None
+    key = str(seg.output_path)
+    if key not in _clip_duration_cache:
+        dur = probe_duration(key)
+        if dur is None:
+            return None
+        _clip_duration_cache[key] = dur
+    return _clip_duration_cache[key]
+
+
+def clamp_duration_to_clip(seg: Segment, duration: float) -> float:
+    """Cap a requested segment length at the clip content available to it — the
+    clip's length minus where playback starts within it (the Edit tab's offset),
+    in seconds. Returns ``duration`` unchanged when the segment has no clip or
+    it can't be probed, so uncapped segments keep whatever they asked for."""
+    clip_dur = clip_duration(seg)
+    if clip_dur is None:
+        return duration
+    off = seg.clip_offset_frames / seg.fps if seg.fps else 0.0
+    return min(duration, max(0.0, clip_dur - off))
+
+
 def compositor_slots(plan: RenderPlan | None) -> list[dict]:
     """RenderPlan -> the compositor widget's slot payload, in screen order.
 
@@ -282,7 +325,9 @@ def compositor_slots(plan: RenderPlan | None) -> list[dict]:
     def seg_list(track: Track) -> list[dict]:
         return [
             {'id': s.id, 'duration': round(s.duration_seconds, 3),
-             'url': clip_url(s), 'status': s.status, 'mirror': bool(s.mirror)}
+             'url': clip_url(s), 'status': s.status, 'mirror': bool(s.mirror),
+             # Where playback starts within the clip file (the Edit tab's offset).
+             'clip_start': round(s.clip_offset_frames / s.fps if s.fps else 0.0, 3)}
             for s in track.segments
         ]
 
@@ -316,7 +361,9 @@ def audio_payload(plan: RenderPlan | None) -> dict | None:
     return {
         'segments': [
             {'id': s.id, 'duration': round(s.duration_seconds, 3),
-             'url': clip_url(s), 'status': s.status}
+             'url': clip_url(s), 'status': s.status,
+             # Where playback starts within the audio file (the Edit tab's offset).
+             'clip_start': round(s.clip_offset_frames / s.fps if s.fps else 0.0, 3)}
             for s in track.segments
         ],
     }
@@ -497,6 +544,7 @@ def build_page() -> None:
                                 on_mirror_toggle=lambda value: handle_segment_mirror(value),
                                 on_analyze_beats=lambda: analyze_project_beats(),
                                 on_expand_clip=lambda: expand_selected_clip(),
+                                on_clip_offset_change=lambda value: handle_clip_offset(value),
                             )
 
                         with ui.tab_panel(project_tab):
@@ -899,6 +947,15 @@ def build_page() -> None:
             plan = load_plan()
             t_idx = plan.track_index_of(seg.id)
             track_kind = plan.tracks[t_idx].kind if t_idx is not None else 'video'
+            # Edit tab's clip offset: how far into the clip playback may start.
+            # A shorter clip (swap) or a longer segment can leave the stored
+            # offset past what fits — clamp it so the slider and renders agree.
+            clip_dur = clip_duration(seg)
+            max_offset = (max(0.0, clip_dur - seg.duration_seconds)
+                          if clip_dur is not None else 0.0)
+            current_off = seg.clip_offset_frames / seg.fps if seg.fps else 0.0
+            if set_clip_offset(seg, current_off, clip_dur):
+                save_plan(plan)
             segment_widget.set_segment({
                 'range_text': range_text_for(seg),
                 'duration': seg.duration_seconds,
@@ -910,6 +967,10 @@ def build_page() -> None:
                 # Load tab: preview of the segment's current clip, if it has one.
                 'clip_url': clip_url(seg),
                 'mirror': bool(seg.mirror),
+                # Edit tab: where playback starts within the clip + how far it
+                # can slide (0/None hides the slider — no clip or no room).
+                'clip_offset': seg.clip_offset_frames / seg.fps if seg.fps else 0.0,
+                'clip_max_offset': max_offset,
                 'status_text': f'Status: {seg.status}{err}',
                 'generate_busy': seg.status in ('queued', 'rendering'),
                 'history_options': history_opts,
@@ -1010,6 +1071,12 @@ def build_page() -> None:
             plan = load_plan()
             seg_id = e.args['id']
             duration = float(e.args['duration'])
+            # Cap at the clip's remaining content (length − start offset), like
+            # the widget does mid-drag: frame quantization or beat snapping could
+            # otherwise settle a hair past what the clip can actually play.
+            seg = plan.find(seg_id)
+            if seg is not None:
+                duration = clamp_duration_to_clip(seg, duration)
             if state['snap_beats'] and state.get('beats'):
                 changed = resnap_after_resize(plan, seg_id, duration,
                                               state['beats']['beats'])
@@ -1407,6 +1474,26 @@ def build_page() -> None:
             seg.mirror = bool(value)
             save_plan(load_plan())
             push_compositor(load_plan())
+
+        def handle_clip_offset(seconds) -> None:
+            """Move where the selected segment's clip playback starts (Edit tab
+            slider). The value is seconds into the clip file, clamped so the whole
+            segment still fits inside it, and stored as a frame count at the
+            segment's fps. The live preview re-seeks at once; a rendered composite
+            re-renders because the offset is part of every content key."""
+            if seconds is None:
+                return
+            seg = current_segment()
+            if seg is None:
+                return
+            clip_dur = clip_duration(seg)
+            if not set_clip_offset(seg, float(seconds), clip_dur):
+                return  # no selection change, or the slider echo from set_segment()
+            save_plan(load_plan())
+            push_compositor(load_plan())
+            # Snap the readout + first-frame preview to the stored frame.
+            segment_widget.set_clip_offset(
+                seg.clip_offset_frames / seg.fps if seg.fps else 0.0)
 
         def on_history_select(path) -> None:
             """Make an earlier take of the selected segment its current clip —

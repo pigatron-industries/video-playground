@@ -39,6 +39,13 @@ class Segment(BaseModel):
     trim_in: float | None = None
     trim_out: float | None = None
     speed_factor: float | None = None
+    # Where playback of this segment's clip starts *within the clip file itself*,
+    # in frames at the segment's fps (the Edit tab's Clip Offset slider). 0 plays
+    # the clip from its first frame; larger values skip ahead — a 10s clip in a
+    # 4s segment with an offset of 6s shows the clip's 6–10s span. The UI clamps
+    # it to what fits (clip duration − segment duration); rendering trims from
+    # this point instead of the clip's start.
+    clip_offset_frames: int = 0
     # When True, this segment's clip plays horizontally flipped (the Edit tab's
     # Mirror switch). The live preview CSS-flips it; composite rendering bakes
     # the flip into its track strip. A mirror-right slot flips on top of this,

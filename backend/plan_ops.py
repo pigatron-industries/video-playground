@@ -295,6 +295,25 @@ def resize_segment(plan: RenderPlan, seg_id: str, duration: float) -> bool:
     return True
 
 
+def set_clip_offset(seg: Segment, seconds: float,
+                    clip_duration: float | None) -> bool:
+    """Set where the segment's clip playback starts — ``seconds`` into the clip
+    file (stored as an integer frame count at the segment's fps). When the clip's
+    duration is known, the offset is clamped so the whole segment still fits
+    inside it (at most clip_duration − segment_duration); an unknown duration
+    only floors the value at 0. Returns True when the stored frames changed."""
+    max_offset = max(0.0, clip_duration - seg.duration_seconds) \
+        if clip_duration is not None else None
+    seconds = max(0.0, float(seconds))
+    if max_offset is not None:
+        seconds = min(seconds, max_offset)
+    frames = int(round(seconds * seg.fps))
+    if frames == seg.clip_offset_frames:
+        return False
+    seg.clip_offset_frames = frames
+    return True
+
+
 def assign_clip(seg: Segment, path: str) -> None:
     """Make ``path`` this segment's current clip and mark it done — whether the
     clip was rendered or uploaded. The previous take (if any) moves to the front
