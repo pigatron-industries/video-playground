@@ -83,6 +83,7 @@ LEGACY_IMAGE_PREFIX = '/api/projects/images/'
 RESOLUTIONS = {
     'Landscape · 768 × 448': (768, 448),
     'Landscape · 1344 × 768': (1344, 768),
+    'Landscape · 1920 × 1080': (1920, 1080),
     'Portrait · 448 × 768': (448, 768),
     'Portrait · 768 × 1344': (768, 1344),
 }
@@ -2035,12 +2036,31 @@ def build_page() -> None:
             # failed renders) export as black for their duration — the same rule
             # the composite preview follows — so they no longer block Render.
             # Only a video track with nothing on it at all has no picture.
+            # Ask where to export before rendering: browse to any folder and
+            # type a file name, defaulting to the project folder's own name.
+            from frontend.path_picker import pick_save_path
+
+            folder = active_folder()
+            default_name = (folder.name if folder else 'final') + '.mp4'
+            dest = await pick_save_path(str(folder) if folder else '', default_name)
+            if not dest:
+                return  # cancelled — nothing rendered
             try:
                 final_path = await run.io_bound(concat_segments, plan)
             except Exception as exc:  # noqa: BLE001 — surface ffmpeg failures
                 ui.notify(f'Concat failed: {exc}', type='negative')
                 return
-            ui.notify(f'Final video: {final_path}')
+            # The export is always built (and cached) as <project>/final.mp4;
+            # hand the user a copy at wherever they asked for it.
+            dest_path = Path(dest)
+            if dest_path != final_path:
+                try:
+                    dest_path.parent.mkdir(parents=True, exist_ok=True)
+                    await run.io_bound(shutil.copyfile, final_path, dest_path)
+                except OSError as exc:  # noqa: BLE001 — surface copy failures
+                    ui.notify(f'Export failed: {exc}', type='negative')
+                    return
+            ui.notify(f'Final video: {dest_path}')
 
         def do_save() -> None:
             if not is_open():
