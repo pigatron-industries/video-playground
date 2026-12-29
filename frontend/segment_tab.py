@@ -98,6 +98,7 @@ class SegmentTab:
         on_analyze_beats=None,
         on_expand_clip=None,
         on_clip_offset_change=None,
+        on_mute_toggle=None,
     ) -> None:
         self._on_prompt_change_cb = on_prompt_change
         self._on_frame_upload_cb = on_frame_upload
@@ -114,6 +115,7 @@ class SegmentTab:
         self._on_analyze_beats_cb = on_analyze_beats
         self._on_expand_clip_cb = on_expand_clip
         self._on_clip_offset_change_cb = on_clip_offset_change
+        self._on_mute_toggle_cb = on_mute_toggle
         self._fps = 24.0
 
         with ui.column().classes('gap-2 w-full').style(
@@ -291,6 +293,19 @@ class SegmentTab:
                                 on_change=self._emit_mirror_toggle,
                             )
 
+                        # Mute keeps this segment's clip sound out of the final
+                        # mix (while the project keeps original clip audio — see
+                        # the Project tab). Shown for every segment: audio-track
+                        # clips are sound too.
+                        with ui.row().classes('items-center w-full no-wrap').style(
+                            'gap: 4px'
+                        ) as self.mute_row:
+                            self.mute_switch = ui.switch(
+                                'Mute clip sound',
+                                value=False,
+                                on_change=self._emit_mute_toggle,
+                            )
+
                         # Clip offset: where playback starts within the loaded clip
                         # (the segment keeps its length; it just shows a later span
                         # of the file). The slider's range is 0..(clip duration −
@@ -437,6 +452,12 @@ class SegmentTab:
         if self._on_mirror_toggle_cb is not None:
             self._on_mirror_toggle_cb(bool(e.value))
 
+    def _emit_mute_toggle(self, e) -> None:
+        # Setting mute_switch.value fires this too; app.py no-ops when the
+        # stored flag already matches, so loading a selection is safe.
+        if self._on_mute_toggle_cb is not None:
+            self._on_mute_toggle_cb(bool(e.value))
+
     def _emit_clip_offset_change(self, e) -> None:
         # Setting clip_offset_slider.value fires this too; app.py no-ops when the
         # frame-snapped offset already matches, so loading a selection is safe.
@@ -528,6 +549,7 @@ class SegmentTab:
         ``start_image_url``, ``end_image_url``, ``clip_url``, ``status_text``,
         ``generate_busy``, ``history_options`` ({path: label}),
         ``show_start_copy``, ``show_end_copy``, ``duration``, ``mirror``,
+        ``muted`` (the Edit tab's mute switch),
         ``kind`` ('video'/'audio' — the segment's track; audio segments hide
         the Generate tab and the mirror switch), ``clip_offset`` (seconds into
         the clip where playback starts) and ``clip_max_offset`` (the largest
@@ -563,6 +585,8 @@ class SegmentTab:
         self.clip_delete.visible = has_clip
         self.mirror_row.visible = not is_audio
         self.mirror_switch.value = bool(view.get('mirror'))
+        # Setting this fires on_value_change; app.py no-ops when it already matches.
+        self.mute_switch.value = bool(view.get('muted'))
         # Edit tab's clip-offset slider: only meaningful while a video clip is
         # loaded and the clip has more media than the segment shows. Setting the
         # value fires on_value_change; app.py no-ops when it already matches.

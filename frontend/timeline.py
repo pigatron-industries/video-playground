@@ -14,10 +14,10 @@ def timeline_height(visible_tracks: int) -> int:
 
 class Timeline(Element, component='timeline.js'):
     def __init__(self, *, tracks=None, segment_status=None, segment_prompts=None,
-                 segment_thumbs=None, beats=None, energy=None, structure=None,
-                 on_select=None, on_resize=None, on_reorder=None, on_seek=None,
-                 on_clip_drop=None, on_file_drop=None, on_beat_onset=None,
-                 on_boundary_move=None):
+                 segment_thumbs=None, segment_audio=None, beats=None, energy=None,
+                 structure=None, on_select=None, on_resize=None, on_reorder=None,
+                 on_seek=None, on_clip_drop=None, on_file_drop=None,
+                 on_beat_onset=None, on_boundary_move=None):
         super().__init__()
         # One row per track: {segments: [{id, duration}], hidden, kind}. Hidden
         # rows (e.g. the right video track while mirroring) stay in the list so
@@ -27,6 +27,9 @@ class Timeline(Element, component='timeline.js'):
         self._props['segmentStatus'] = segment_status or {}    # segId -> status
         self._props['segmentPrompts'] = segment_prompts or {}  # segId -> has prompt
         self._props['segmentThumbs'] = segment_thumbs or {}    # segId -> clip URL
+        # segId -> {'audio': bool, 'muted': bool} for segments whose clip carries
+        # sound — the block draws a speaker icon (struck through when muted).
+        self._props['segmentAudio'] = segment_audio or {}
         self._props['beats'] = beats                           # {bpm, beats: [t,...]} | None
         self._props['energy'] = energy                         # {sections: [{start,end,level}]} | None
         self._props['structure'] = structure                   # {boundaries: [t,...]} | None
@@ -50,13 +53,15 @@ class Timeline(Element, component='timeline.js'):
         if on_boundary_move:
             self.on('boundarymove', on_boundary_move)  # e.args = {'index': int, 't': float} — dragged section-change line
 
-    def load(self, tracks, statuses, prompts, thumbs=None):
+    def load(self, tracks, statuses, prompts, thumbs=None, audio=None):
         """Replace everything in one round trip."""
         self._props['tracks'] = tracks
         self._props['segmentStatus'] = dict(statuses)
         self._props['segmentPrompts'] = dict(prompts)
         if thumbs is not None:
             self._props['segmentThumbs'] = dict(thumbs)
+        if audio is not None:
+            self._props['segmentAudio'] = dict(audio)
         self.update()
 
     def set_tracks(self, tracks):
@@ -88,6 +93,22 @@ class Timeline(Element, component='timeline.js'):
         else:
             thumbs.pop(seg_id, None)
         self._props['segmentThumbs'] = thumbs
+        self.update()
+
+    def set_segment_audio(self, mapping):
+        """Replace the whole segment-audio map (``{segId: {'audio', 'muted'}}``)."""
+        self._props['segmentAudio'] = dict(mapping)
+        self.update()
+
+    def set_segment_audio_for(self, seg_id, info):
+        """Update one segment's speaker-icon state; ``None`` clears it (the clip
+        has no sound — or none was confirmed)."""
+        audio = dict(self._props['segmentAudio'])
+        if info:
+            audio[seg_id] = info
+        else:
+            audio.pop(seg_id, None)
+        self._props['segmentAudio'] = audio
         self.update()
 
     def select(self, track_idx, seg_id=None):

@@ -17,6 +17,7 @@ from backend.beats import (
     analyze_beats,
     audio_items_from_plan,
     beat_snapped_duration,
+    duration_in_beats,
     load_cached_beats,
     save_beat_onset,
     save_structure_boundaries,
@@ -272,6 +273,46 @@ def test_beat_snapped_duration_custom_count() -> None:
     """n_beats scales the span."""
     beats = [i * 0.5 for i in range(20)]
     assert beat_snapped_duration(beats, 0.0, n_beats=8) == pytest.approx(4.0)
+
+
+# ---- duration_in_beats --------------------------------------------------------
+
+def test_duration_in_beats_on_grid() -> None:
+    """Evenly spaced beats, start on a beat → exactly n intervals."""
+    # 120 BPM: beats every 0.5s from t=0.
+    beats = [i * 0.5 for i in range(41)]
+    assert duration_in_beats(beats, 0.0, 8) == pytest.approx(4.0)
+    assert duration_in_beats(beats, 2.0, 4) == pytest.approx(2.0)
+
+
+def test_duration_in_beats_off_grid_start() -> None:
+    """Start between beats → the span is measured from the nearest beat to its
+    end, so an off-grid start still lands on a detected beat."""
+    beats = [i * 0.5 for i in range(41)]
+    # Start 0.3 → nearest beat is 0.5; 4 intervals later is 2.5 → duration 2.2.
+    assert duration_in_beats(beats, 0.3, 4) == pytest.approx(2.2)
+
+
+def test_duration_in_beats_uneven_gaps_keep_interval_count() -> None:
+    """Uneven detected intervals: the segment covers exactly n of them."""
+    # Mostly 0.5s gaps with one stretched interval (1.0 → 1.7).
+    beats = [0.0, 0.5, 1.0, 1.7, 2.2, 2.7]
+    # Start at beat 1.0, 3 intervals later is 2.7 → duration 1.7 (not 1.5).
+    assert duration_in_beats(beats, 1.0, 3) == pytest.approx(1.7)
+
+
+def test_duration_in_beats_past_last_beat_falls_back_to_median() -> None:
+    """No detected beat far enough ahead → n × median interval."""
+    beats = [0.0, 0.5, 1.0]
+    assert duration_in_beats(beats, 10.0, 4) == pytest.approx(2.0)
+
+
+def test_duration_in_beats_no_usable_beats() -> None:
+    """Empty list / no gaps / invalid count → None so the caller can decide."""
+    assert duration_in_beats([], 0.0, 4) is None
+    assert duration_in_beats([1.0], 0.0, 4) is None
+    assert duration_in_beats([1.0, 1.0, 1.0], 0.0, 4) is None
+    assert duration_in_beats([0.0, 0.5, 1.0], 0.0, 0) is None
 
 
 # ---- _extend_beats_to_head ---------------------------------------------------

@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import backend.render as render_mod
 from backend.models import DEFAULT_FPS, RenderPlan, Segment, Track
+from fake_ffmpeg import FakePopen
 
 
 def _clip(name: str) -> str:
@@ -52,6 +53,7 @@ def _install_fake_ffmpeg(monkeypatch, calls: list[list[str]],
         return SimpleNamespace(returncode=0, stderr='')
 
     monkeypatch.setattr(render_mod.subprocess, 'run', fake_run)
+    monkeypatch.setattr(render_mod.subprocess, 'Popen', FakePopen(calls))
     if sizes is None:
         monkeypatch.setattr(render_mod, 'probe_video_size', lambda p: (768, 448))
     else:
@@ -326,12 +328,62 @@ def test_multi_track_export_uses_composite_pipeline(tmp_path: Path, monkeypatch)
     assert (tmp_path / 'final.key').exists()
     # The composite preview was produced alongside the export.
     assert (tmp_path / 'renders' / 'composite.mp4').exists()
-    # final.mp4 is a stream-copy remux of the composited picture (the atomic
-    # write goes through a hidden .part.mp4 temp beside it)...
-    assert any(_is_copy_splice(c) and '.final.' in Path(c[-1]).name
-               for c in calls)
+    # final.mp4 is a stream-copy remux of the composited picture — a direct
+    # -c copy (not the concat demuxer), written atomically through a hidden
+    # .part temp beside it...
+    assert any('-c' in c and 'copy' in c and '-f' not in c
+               and '.final.' in Path(c[-1]).name for c in calls)
     # ...and the audio bed was muxed onto it (bed encode + mux).
     assert any('-shortest' in c for c in calls)
+
+
+def test_export_renders_full_res_after_preview(tmp_path: Path, monkeypatch) -> None:
+    """The preview scheduler renders composite.mp4 at PREVIEW_SCALE; clicking
+    Render must not find that sidecar fresh and remux the low-res file into
+    final.mp4 — the whole-plan key covers the scale, so the export re-renders
+    its chunks at full resolution."""
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls)
+    monkeypatch.setattr(render_mod, 'project_dir', lambda: tmp_path)
+    plan = _two_track_plan()  # 768x448, two slots -> full-res cells are 384x448
+
+    # The preview pass (what the scheduler runs automatically), at half scale.
+    render_mod.render_composite(plan, base_dir=tmp_path)
+    n = len(calls)
+    assert not any('s=384x448' in ' '.join(c) for c in calls)
+
+    # The export: same plan, full resolution — must re-render, not no-op.
+    render_mod.concat_segments(plan)
+    assert len(calls) > n
+    # Full-res pieces were encoded (the fake harness renders clip-less-size
+    # placeholders at the cell size: 384x448 unscaled vs 192x224 for preview).
+    assert any('s=384x448' in ' '.join(c) for c in calls[n:])
+
+
+def test_export_reports_progress(tmp_path: Path, monkeypatch) -> None:
+    """concat_segments forwards progress to its callback: the composite path
+    inherits render_composite's piece/chunk accounting."""
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls)
+    monkeypatch.setattr(render_mod, 'project_dir', lambda: tmp_path)
+    plan = _two_track_plan()
+
+    fractions: list[float] = []
+    render_mod.concat_segments(plan, on_progress=fractions.append)
+    assert fractions, 'no progress reported'
+    assert all(0.0 <= f <= 1.0 for f in fractions)
+
+
+def test_export_pieces_path_reports_per_piece(tmp_path: Path, monkeypatch) -> None:
+    """The single-slot mixed-size path reports one fraction per segment piece."""
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls, sizes={'b.mp4': (1280, 720)})
+    monkeypatch.setattr(render_mod, 'project_dir', lambda: tmp_path)
+    plan = _plan([_seg(clip='a'), _seg(clip='b')])  # mixed sizes -> pieces path
+
+    fractions: list[float] = []
+    render_mod.concat_segments(plan, on_progress=fractions.append)
+    assert fractions == [0.5, 1.0]
 
 
 def test_multi_track_export_unchanged_is_a_noop(tmp_path: Path, monkeypatch) -> None:
@@ -352,8 +404,7 @@ def test_multi_track_export_unchanged_is_a_noop(tmp_path: Path, monkeypatch) -> 
 
 def test_multi_track_audio_edit_rebuilds_export(tmp_path: Path, monkeypatch) -> None:
     """Swapping the soundtrack changes the export key even though the picture is
-    untouched — final.mp4 rebuilds (remux + bed + mux) while composite.mp4 stays
-    fresh."""
+    untouched — final.mp4 rebuilds while composite.mp4 keeps its cached chunks."""
     calls: list[list[str]] = []
     _install_fake_ffmpeg(monkeypatch, calls)
     monkeypatch.setattr(render_mod, 'project_dir', lambda: tmp_path)
@@ -364,8 +415,11 @@ def test_multi_track_audio_edit_rebuilds_export(tmp_path: Path, monkeypatch) -> 
 
     plan.tracks[-1].segments[0].output_path = _clip('snd2.m4a')
     render_mod.concat_segments(plan)
-    # +remux of the (fresh) composite, +bed re-encode, +mux — no chunk work.
-    assert len(calls) == n + 3
+    # The composite's key covers the soundtrack now: its splice re-runs (+1),
+    # its bed re-encodes (+1) and muxes onto composite.mp4 (+1) — no chunk work,
+    # since the picture stages stay cached. Then final.mp4 remuxes the composite
+    # (+1) and muxes the (already-built) bed onto it (+1).
+    assert len(calls) == n + 5
 
 
 def test_render_leaves_no_temp_files(tmp_path: Path, monkeypatch) -> None:

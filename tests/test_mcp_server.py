@@ -118,6 +118,27 @@ def test_insert_segment_explicit_duration_wins(project):
     assert seg["duration_frames"] == round(3.7 * 24)
 
 
+def test_insert_segment_duration_beats(project):
+    """duration_beats converts with the beat analysis: 8 beats at 120 BPM (grid
+    from t=0) is a 4 s segment ending on the detected beat."""
+    _add_audio_clip()
+    _write_beat_cache([i * 0.5 for i in range(0, 41)])
+    seg = insert_segment(0, duration_beats=8)
+    assert abs(seg["duration_seconds"] - 4.0) < 0.05
+
+
+def test_insert_segment_duration_beats_wins_over_seconds(project):
+    _add_audio_clip()
+    _write_beat_cache([i * 0.5 for i in range(0, 41)])
+    seg = insert_segment(0, duration=3.0, duration_beats=8)
+    assert abs(seg["duration_seconds"] - 4.0) < 0.05
+
+
+def test_insert_segment_duration_beats_without_analysis_raises(project):
+    with pytest.raises(RuntimeError, match="beat analysis"):
+        insert_segment(0, duration_beats=4)
+
+
 def test_fill_track_appends_and_trims(project):
     insert_segment(0, duration=3.0)
     out = fill_track(0, target_end=10.0)
@@ -132,6 +153,22 @@ def test_update_segment_fields(project):
     assert updated["duration_frames"] == 60
     assert updated["prompt"] == "drone shot"
     assert updated["mirror"] is True
+
+
+def test_update_segment_duration_beats(project):
+    """Resizing by beats: a segment starting at t=0 resized to 4 beats on the
+    120 BPM grid ends on the beat at 2.0 s."""
+    _add_audio_clip()
+    _write_beat_cache([i * 0.5 for i in range(0, 41)])
+    seg = insert_segment(0, duration=3.0)
+    updated = update_segment(seg["id"], duration_beats=4)
+    assert abs(updated["duration_seconds"] - 2.0) < 0.05
+
+
+def test_update_segment_duration_beats_without_analysis_raises(project):
+    seg = insert_segment(0, duration=3.0)
+    with pytest.raises(RuntimeError, match="beat analysis"):
+        update_segment(seg["id"], duration_beats=4)
 
 
 def test_update_segment_assigns_clip_by_name(project):

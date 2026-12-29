@@ -47,6 +47,7 @@ from backend.plan_ops import (
 )
 from backend.queue import render_queue
 from backend.render import (
+    clip_has_audio,
     composite_is_fresh,
     composite_key,
     concat_segments,
@@ -257,6 +258,34 @@ def thumbs_payload(plan: RenderPlan) -> dict[str, str]:
     return {s.id: url for s in all_segments(plan) if (url := clip_url(s))}
 
 
+def segment_audio_info(seg: Segment, keep_clip_audio: bool) -> dict | None:
+    """Speaker-icon state for one timeline block: None when the project doesn't
+    keep clip sound, the segment has no finished clip, or its clip carries no
+    confirmed audio stream (no icon in any of those cases), else
+    ``{'audio': True, 'muted': bool}`` — the mute flag draws the struck-through
+    speaker. The probe is cached per clip path (clips are content-addressed)."""
+    if not keep_clip_audio:
+        return None
+    if seg.status != 'done' or not seg.output_path:
+        return None
+    if not clip_has_audio(seg.output_path):
+        return None
+    return {'audio': True, 'muted': bool(seg.muted)}
+
+
+def segment_audio_payload(plan: RenderPlan) -> dict[str, dict]:
+    """Segment id -> speaker-icon state for every segment whose clip has sound
+    (only while the project keeps original clip audio)."""
+    if not plan.keep_clip_audio:
+        return {}
+    out = {}
+    for s in all_segments(plan):
+        info = segment_audio_info(s, True)
+        if info is not None:
+            out[s.id] = info
+    return out
+
+
 def layout_key(plan: RenderPlan) -> str:
     """Compact fingerprint of everything the timeline canvas draws. The live
     refresh timer compares it against the last pushed state, so edits made
@@ -264,7 +293,8 @@ def layout_key(plan: RenderPlan) -> str:
     are noticed and redrawn — while internal pushes update it themselves and
     never trigger a redundant reload."""
     return json.dumps([tracks_payload(plan), statuses_payload(plan),
-                       thumbs_payload(plan)], sort_keys=True)
+                       thumbs_payload(plan), segment_audio_payload(plan)],
+                      sort_keys=True)
 
 
 def clip_url(seg: Segment) -> str | None:
@@ -328,7 +358,9 @@ def compositor_slots(plan: RenderPlan | None) -> list[dict]:
             {'id': s.id, 'duration': round(s.duration_seconds, 3),
              'url': clip_url(s), 'status': s.status, 'mirror': bool(s.mirror),
              # Where playback starts within the clip file (the Edit tab's offset).
-             'clip_start': round(s.clip_offset_frames / s.fps if s.fps else 0.0, 3)}
+             # camelCase: NiceGUI passes prop keys through verbatim, and the
+             # widget reads target.clipStart.
+             'clipStart': round(s.clip_offset_frames / s.fps if s.fps else 0.0, 3)}
             for s in track.segments
         ]
 
@@ -363,8 +395,9 @@ def audio_payload(plan: RenderPlan | None) -> dict | None:
         'segments': [
             {'id': s.id, 'duration': round(s.duration_seconds, 3),
              'url': clip_url(s), 'status': s.status,
-             # Where playback starts within the audio file (the Edit tab's offset).
-             'clip_start': round(s.clip_offset_frames / s.fps if s.fps else 0.0, 3)}
+             # Where playback starts within the audio file (the Edit tab's
+             # offset) — camelCase to match the widget's prop contract.
+             'clipStart': round(s.clip_offset_frames / s.fps if s.fps else 0.0, 3)}
             for s in track.segments
         ],
     }
@@ -473,7 +506,13 @@ def build_page() -> None:
             # comp_retry_after backs off failures so a bad clip can't spin.
             'comp_wait': None,
             'comp_rendering': False,
+            'comp_progress': None,   # 0.0–1.0 completion of the running render job
             'comp_retry_after': 0.0,
+            # Final-export progress (see concat_final / refresh_export_dialog):
+            # export_active keeps the modal open while the ffmpeg job runs, and
+            # export_progress carries its 0.0–1.0 fraction from the worker thread.
+            'export_active': False,
+            'export_progress': None,
             'badge_text': None,  # last mode badge text pushed (dedupe)
             'snap_beats': False,     # beat snapping for edge-resize (toolbar toggle)
             'beats': None,           # beats currently on the ruler ({bpm, beats} | None)
@@ -546,6 +585,7 @@ def build_page() -> None:
                                 on_analyze_beats=lambda: analyze_project_beats(),
                                 on_expand_clip=lambda: expand_selected_clip(),
                                 on_clip_offset_change=lambda value: handle_clip_offset(value),
+                                on_mute_toggle=lambda value: handle_segment_mute(value),
                             )
 
                         with ui.tab_panel(project_tab):
@@ -557,6 +597,7 @@ def build_page() -> None:
                                 on_track_count_change=lambda count: on_track_count_change(count),
                                 on_mirror_toggle=lambda value: handle_mirror_toggle(value),
                                 on_audio_toggle=lambda value: handle_audio_toggle(value),
+                                on_keep_clip_audio_change=lambda value: handle_keep_clip_audio(value),
                             )
 
                 # top-right: tabbed panel — Preview / Render Queue / Media.
@@ -829,15 +870,26 @@ def build_page() -> None:
                 slots = compositor_slots(plan)
                 mode = 'live'
             # The soundtrack rides along with the slots in one change check —
-            # audio edits (assign, resize, remove track) refresh it too.
+            # audio edits (assign, resize, remove track) refresh it too. The
+            # project frame's dimensions ride along as well: they set the
+            # preview area's aspect ratio so live slots crop like the render.
             audio = audio_payload(plan)
-            blob = json.dumps([slots, audio], sort_keys=True)
+            frame = ([plan.width, plan.height]
+                     if plan is not None and is_open() else None)
+            blob = json.dumps([slots, audio, frame], sort_keys=True)
             if blob != state['comp_blob']:
                 state['comp_blob'] = blob
                 compositor.set_slots(slots)
                 compositor.set_audio(audio)
-            badge = {'live': 'Live', 'rendering': 'Rendering…',
-                     'rendered': 'Rendered'}[mode]
+                compositor.set_frame(*(frame or (None, None)))
+            # While rendering, the badge shows live progress (the render job
+            # reports a 0–1 fraction; None until its first report lands).
+            if mode == 'rendering' and state['comp_progress'] is not None:
+                pct = round(state['comp_progress'] * 100)
+                badge = f'Rendering… {pct}%'
+            else:
+                badge = {'live': 'Live', 'rendering': 'Rendering…',
+                         'rendered': 'Rendered'}[mode]
             if badge != state['badge_text']:
                 state['badge_text'] = badge
                 comp_badge.text = badge
@@ -874,15 +926,28 @@ def build_page() -> None:
 
         async def _render_composite_job(plan: RenderPlan, base: Path | None) -> None:
             """Run one composite render off the event loop; failures are logged
-            (the live preview keeps working) and retried after a backoff."""
+            (the live preview keeps working) and retried after a backoff. The
+            render reports its completion fraction as it goes — push_compositor
+            picks it up on the next refresh tick and shows it in the badge."""
             state['comp_rendering'] = True
+            state['comp_progress'] = None
+
+            def _report(fraction: float) -> None:
+                # Called from the worker thread; a plain dict write is enough —
+                # push_compositor reads it on the event loop's refresh tick.
+                state['comp_progress'] = fraction
+
             try:
-                await run.io_bound(render_composite, plan, base)
+                # on_progress must stay a keyword argument: positionally it would
+                # land in render_composite's ``scale`` parameter.
+                await run.io_bound(render_composite, plan, base,
+                                   on_progress=_report)
             except Exception as exc:  # noqa: BLE001 — one bad composite must not break the page
                 print(f'composite preview render failed: {exc}')
                 state['comp_retry_after'] = time.monotonic() + COMPOSITE_RETRY_AFTER_S
             finally:
                 state['comp_rendering'] = False
+                state['comp_progress'] = None
 
         def push_timeline(plan: RenderPlan) -> None:
             """Python-initiated change: send the whole layout to the widget."""
@@ -892,6 +957,7 @@ def build_page() -> None:
                 statuses=statuses_payload(plan),
                 prompts=prompts_payload(plan),
                 thumbs=thumbs_payload(plan),
+                audio=segment_audio_payload(plan),
             )
             set_timeline_box_height(plan)
             total_label.text = f'Total {plan.duration:.1f}s'
@@ -968,6 +1034,8 @@ def build_page() -> None:
                 # Load tab: preview of the segment's current clip, if it has one.
                 'clip_url': clip_url(seg),
                 'mirror': bool(seg.mirror),
+                # Edit tab: whether this segment's clip sound is muted.
+                'muted': bool(seg.muted),
                 # Edit tab: where playback starts within the clip + how far it
                 # can slide (0/None hides the slider — no clip or no room).
                 'clip_offset': seg.clip_offset_frames / seg.fps if seg.fps else 0.0,
@@ -985,6 +1053,9 @@ def build_page() -> None:
             # Clip swaps (upload / history pick) land here — refresh the block's
             # thumbnail so it shows what the segment now points at.
             timeline.set_segment_thumb(seg.id, clip_url(seg))
+            # ...and its speaker icon (a swapped-in clip may carry sound or not).
+            timeline.set_segment_audio_for(
+                seg.id, segment_audio_info(seg, bool(plan.keep_clip_audio)))
 
         def refresh_status(seg_id: str) -> None:
             """Mirror a segment's render status onto its canvas block and, if it's the
@@ -996,6 +1067,10 @@ def build_page() -> None:
             # URL — keep the block's thumbnail in step. Cheap no-op otherwise:
             # the widget caches videos by URL and only repaints on real change.
             timeline.set_segment_thumb(seg_id, clip_url(seg) if seg else None)
+            # A finished render may bring sound with it — keep the speaker icon in step.
+            keep = load_plan().keep_clip_audio if is_open() else False
+            timeline.set_segment_audio_for(
+                seg_id, segment_audio_info(seg, bool(keep)) if seg else None)
             if state['sel_id'] == seg_id:
                 segment_widget.update_generate_button(status in ('queued', 'rendering'))
                 err = f' — {seg.error}' if seg and seg.error else ''
@@ -1476,6 +1551,23 @@ def build_page() -> None:
             save_plan(load_plan())
             push_compositor(load_plan())
 
+        def handle_segment_mute(value: bool) -> None:
+            """Mute/unmute the selected segment's clip sound (Edit tab switch).
+
+            The flag only matters while the project keeps original clip audio
+            (Project tab), but it's stored either way so flipping that setting on
+            later restores the per-segment choices. The timeline block's speaker
+            icon updates at once; a rendered export rebuilds because the mute
+            flags are part of its cache key."""
+            seg = current_segment()
+            if seg is None or bool(seg.muted) == bool(value):
+                return  # no selection, or the switch echo from set_segment()
+            seg.muted = bool(value)
+            plan = load_plan()
+            save_plan(plan)
+            timeline.set_segment_audio_for(
+                seg.id, segment_audio_info(seg, bool(plan.keep_clip_audio)))
+
         def handle_clip_offset(seconds) -> None:
             """Move where the selected segment's clip playback starts (Edit tab
             slider). The value is seconds into the clip file, clamped so the whole
@@ -1558,6 +1650,20 @@ def build_page() -> None:
                                           audio_flag(plan))
                 return
             save_plan(plan)
+            push_timeline(plan)
+
+        def handle_keep_clip_audio(value: bool) -> None:
+            """Keep the video clips' original sound in the final mix (Project tab
+            switch). Per-segment mute flags stay stored either way, so turning it
+            back on restores them."""
+            if not is_open():
+                return
+            plan = load_plan()
+            if bool(plan.keep_clip_audio) == bool(value):
+                return  # the switch echo from set_keep_clip_audio()
+            plan.keep_clip_audio = bool(value)
+            save_plan(plan)
+            # Speaker icons only show while clip sound is kept — redraw them.
             push_timeline(plan)
 
         async def analyze_project_beats() -> None:
@@ -2045,22 +2151,39 @@ def build_page() -> None:
             dest = await pick_save_path(str(folder) if folder else '', default_name)
             if not dest:
                 return  # cancelled — nothing rendered
+            # A modal progress bar so a long export doesn't look like a hang.
+            # The job reports its fraction from the worker thread into state;
+            # refresh_export_dialog mirrors it onto the dialog on the event
+            # loop's tick (same pattern as the composite render badge).
+            state['export_active'] = True
+            state['export_progress'] = None
+            export_dialog.open()
+
+            def _report(fraction: float) -> None:
+                state['export_progress'] = fraction
+
             try:
-                final_path = await run.io_bound(concat_segments, plan)
-            except Exception as exc:  # noqa: BLE001 — surface ffmpeg failures
-                ui.notify(f'Concat failed: {exc}', type='negative')
-                return
-            # The export is always built (and cached) as <project>/final.mp4;
-            # hand the user a copy at wherever they asked for it.
-            dest_path = Path(dest)
-            if dest_path != final_path:
                 try:
-                    dest_path.parent.mkdir(parents=True, exist_ok=True)
-                    await run.io_bound(shutil.copyfile, final_path, dest_path)
-                except OSError as exc:  # noqa: BLE001 — surface copy failures
-                    ui.notify(f'Export failed: {exc}', type='negative')
+                    final_path = await run.io_bound(concat_segments, plan,
+                                                    on_progress=_report)
+                except Exception as exc:  # noqa: BLE001 — surface ffmpeg failures
+                    ui.notify(f'Concat failed: {exc}', type='negative')
                     return
-            ui.notify(f'Final video: {dest_path}')
+                # The export is always built (and cached) as <project>/final.mp4;
+                # hand the user a copy at wherever they asked for it.
+                dest_path = Path(dest)
+                if dest_path != final_path:
+                    export_label.text = 'Copying…'
+                    try:
+                        dest_path.parent.mkdir(parents=True, exist_ok=True)
+                        await run.io_bound(shutil.copyfile, final_path, dest_path)
+                    except OSError as exc:  # noqa: BLE001 — surface copy failures
+                        ui.notify(f'Export failed: {exc}', type='negative')
+                        return
+                ui.notify(f'Final video: {dest_path}')
+            finally:
+                state['export_active'] = False
+                export_dialog.close()
 
         def do_save() -> None:
             if not is_open():
@@ -2086,6 +2209,8 @@ def build_page() -> None:
             project_widget.set_resolution(res_label)
             project_widget.set_tracks(len(plan.video_tracks), mirror_flag(plan),
                                       audio_flag(plan))
+            # The keep-clip-sound preference travels with the project file too.
+            project_widget.set_keep_clip_audio(bool(plan.keep_clip_audio))
             push_timeline(plan)
             select(None)
             # The Snap to Beat preference travels with the project file —
@@ -2142,6 +2267,37 @@ def build_page() -> None:
             push_compositor(plan)
 
         ui.timer(0.5, refresh_live_panels)
+
+        # ---- export progress modal ---------------------------------------
+        # Persistent (blocks interaction until the job ends) so a multi-minute
+        # full-res export reads as active work, not a hung button. The worker
+        # thread only writes state['export_progress']; this timer mirrors it.
+        with ui.dialog().props('persistent') as export_dialog:
+            with ui.column().classes('gap-3').style(
+                    'min-width: 380px; padding: 24px; background:#232328;'
+                    'border-radius: 8px'):
+                export_label = ui.label('Exporting…').classes('text-subtitle1')
+                export_bar = ui.linear_progress(value=0.0)
+
+        def refresh_export_dialog() -> None:
+            """Mirror the running export's progress into the modal — a no-op
+            between exports."""
+            if not state['export_active']:
+                return
+            frac = state['export_progress']
+            if frac is None:
+                # No reports yet (e.g. a fast stream-copy splice): animate the
+                # bar instead of showing a frozen zero.
+                export_bar.props('indeterminate')
+                export_label.text = 'Exporting…'
+            else:
+                if 'indeterminate' in export_bar._props:
+                    del export_bar._props['indeterminate']
+                export_bar.value = min(1.0, max(0.0, frac))
+                export_bar.update()
+                export_label.text = f'Exporting… {round(frac * 100)}%'
+
+        ui.timer(0.25, refresh_export_dialog)
 
         # Restore on page load / browser refresh if the server already has a
         # project open; otherwise just put the editor in its "nothing selected" state.

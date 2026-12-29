@@ -141,6 +141,33 @@ def test_insert_explicit_duration_wins_over_snap(client, tmp_path):
     assert r.json()["segment"]["duration_frames"] == round(3.7 * 24)
 
 
+def test_insert_duration_beats(client, tmp_path):
+    """duration_beats converts with the beat analysis: 8 beats at 120 BPM (grid
+    from t=0) is a 4 s segment ending on the detected beat."""
+    _add_audio_clip(tmp_path)
+    _write_beat_cache([i * 0.5 for i in range(0, 41)])
+
+    r = client.post("/api/projects/tracks/0/segments", json={"duration_beats": 8})
+    assert r.status_code == 200
+    seg = r.json()["segment"]
+    assert abs(seg["duration_seconds"] - 4.0) < 1e-6
+
+
+def test_insert_duration_beats_wins_over_duration(client, tmp_path):
+    _add_audio_clip(tmp_path)
+    _write_beat_cache([i * 0.5 for i in range(0, 41)])
+
+    r = client.post("/api/projects/tracks/0/segments",
+                    json={"duration": 3.0, "duration_beats": 8})
+    assert abs(r.json()["segment"]["duration_seconds"] - 4.0) < 1e-6
+
+
+def test_insert_duration_beats_without_analysis_400(client):
+    r = client.post("/api/projects/tracks/0/segments", json={"duration_beats": 4})
+    assert r.status_code == 400
+    assert "beat analysis" in r.json()["detail"]
+
+
 # ---------------------------------------------------------------------------
 # Fill
 # ---------------------------------------------------------------------------
@@ -192,6 +219,28 @@ def test_patch_duration_prompt_mirror(client):
     assert updated["mirror"] is True
     # Persisted too.
     assert _plan(client).find(seg["id"]).prompt == "a drone shot"
+
+
+def test_patch_duration_beats(client, tmp_path):
+    """Resizing by beats: a segment starting at t=0 resized to 4 beats on the
+    120 BPM grid ends on the beat at 2.0 s."""
+    _add_audio_clip(tmp_path)
+    _write_beat_cache([i * 0.5 for i in range(0, 41)])
+    seg = client.post("/api/projects/tracks/0/segments",
+                      json={"duration": 3.0}).json()["segment"]
+    r = client.patch(f"/api/projects/segments/{seg['id']}",
+                     json={"duration_beats": 4})
+    assert r.status_code == 200
+    updated = r.json()["segment"]
+    assert abs(updated["duration_seconds"] - 2.0) < 1e-6
+
+
+def test_patch_duration_beats_without_analysis_400(client):
+    seg = client.post("/api/projects/tracks/0/segments", json={}).json()["segment"]
+    r = client.patch(f"/api/projects/segments/{seg['id']}",
+                     json={"duration_beats": 4})
+    assert r.status_code == 400
+    assert "beat analysis" in r.json()["detail"]
 
 
 def test_patch_clip_by_path_copies_into_clips(client, tmp_path):

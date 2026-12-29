@@ -27,7 +27,8 @@ from mcp.server.mcpserver import MCPServer
 
 from backend import storage
 from backend.beats import (analyze_beats, audio_items_from_plan,
-                           beat_snapped_duration, load_cached_beats)
+                           beat_snapped_duration, duration_in_beats,
+                           load_cached_beats)
 from backend.models import RenderPlan, Segment
 # plan_ops functions the tools wrap; the two whose names collide with tool
 # names get underscore aliases so the wrappers can call them without recursion.
@@ -100,7 +101,7 @@ def get_beats(analyze: bool = False) -> dict[str, Any]:
 @mcp.tool()
 def insert_segment(track_idx: int, before_id: str | None = None,
                    duration: float | None = None, snap_to_beats: bool | None = None,
-                   clip: str | None = None) -> dict[str, Any]:
+                   clip: str | None = None, duration_beats: int | None = None) -> dict[str, Any]:
     """Insert a new segment into a track.
 
     Args:
@@ -113,6 +114,11 @@ def insert_segment(track_idx: int, before_id: str | None = None,
         clip: Absolute filesystem path to a video file — stored
             content-addressed in clips/ and assigned to the new segment, so it
             comes back playable (status done) in one call.
+        duration_beats: Length as a whole number of beats instead of seconds —
+            converted with the project's beat analysis (the segment ends on the
+            detected beat that many intervals after its start). Wins over
+            ``duration`` and the snap-to-beats default; requires an analyzed
+            audio track.
 
     Returns the created segment with its ID, duration and clip path.
     """
@@ -123,10 +129,17 @@ def insert_segment(track_idx: int, before_id: str | None = None,
     if before_id is not None and track.index_of(before_id) is None:
         raise RuntimeError(f"No segment {before_id} on track {track_idx}")
 
+    start = (track.span_of(before_id)[0] if before_id is not None
+             else track.duration)
     dur = duration
-    if dur is None:
-        start = (track.span_of(before_id)[0] if before_id is not None
-                 else track.duration)
+    if duration_beats is not None:
+        beats = (_cached_beats(plan) or {}).get("beats") or []
+        dur = duration_in_beats(beats, start, duration_beats)
+        if dur is None:
+            raise RuntimeError(
+                "duration_beats needs a beat analysis — analyze the audio track "
+                "first (get_beats with analyze=true)")
+    elif dur is None:
         snap = plan.snap_to_beats if snap_to_beats is None else snap_to_beats
         beats = ((_cached_beats(plan) or {}).get("beats") or []) if snap else []
         dur = beat_snapped_duration(beats, start) if beats else None
@@ -173,7 +186,8 @@ def fill_track(track_idx: int, target_end: float,
 def update_segment(segment_id: str, duration: float | None = None,
                    prompt: str | None = None, mirror: bool | None = None,
                    clip: str | None = None,
-                   clip_offset: float | None = None) -> dict[str, Any]:
+                   clip_offset: float | None = None,
+                   duration_beats: int | None = None) -> dict[str, Any]:
     """Edit a segment in place; only the fields provided are changed.
 
     Args:
@@ -187,6 +201,10 @@ def update_segment(segment_id: str, duration: float | None = None,
             clips/, like insert_segment's) or a filename already in clips/ —
             either way it assigns the clip and marks the segment done, like
             dropping a file onto its timeline block.
+        duration_beats: New length as a whole number of beats instead of seconds
+            — converted with the project's beat analysis so the segment ends on
+            the detected beat that many intervals after its start. Wins over
+            ``duration``; requires an analyzed audio track.
 
     Returns the updated segment.
     """
@@ -195,8 +213,18 @@ def update_segment(segment_id: str, duration: float | None = None,
     if seg is None:
         raise RuntimeError(f"No segment {segment_id} in the open project")
     changed = False
-    if duration is not None:
-        changed = resize_segment(plan, segment_id, duration) or changed
+    new_duration = duration
+    if duration_beats is not None:
+        t_idx = plan.track_index_of(segment_id)
+        start = plan.tracks[t_idx].span_of(segment_id)[0] if t_idx is not None else 0.0
+        beats = (_cached_beats(plan) or {}).get("beats") or []
+        new_duration = duration_in_beats(beats, start, duration_beats)
+        if new_duration is None:
+            raise RuntimeError(
+                "duration_beats needs a beat analysis — analyze the audio track "
+                "first (get_beats with analyze=true)")
+    if new_duration is not None:
+        changed = resize_segment(plan, segment_id, new_duration) or changed
     if prompt is not None and prompt != seg.prompt:
         seg.prompt = prompt
         changed = True

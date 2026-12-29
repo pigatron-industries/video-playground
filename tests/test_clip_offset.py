@@ -113,8 +113,8 @@ def test_composite_key_changes_with_offset() -> None:
 def test_strip_and_piece_keys_change_with_offset() -> None:
     base = Track(segments=[_seg(clip='a')])
     shifted = Track(segments=[_seg(clip='a', offset_frames=48)])
-    assert (render_mod._track_strip_key(shifted)
-            != render_mod._track_strip_key(base))
+    assert (render_mod._track_strip_key(shifted, 768, 448)
+            != render_mod._track_strip_key(base, 768, 448))
     assert (render_mod._segment_piece_key(shifted.segments[0], 768, 448)
             != render_mod._segment_piece_key(base.segments[0], 768, 448))
 
@@ -212,3 +212,25 @@ def test_audio_strip_key_changes_with_offset() -> None:
     shifted = [(_clip('snd'), 2.0, 1.5)]
     assert (render_mod._audio_strip_key(shifted)
             != render_mod._audio_strip_key(base))
+
+
+# --- live-preview payload contract ---------------------------------------------
+
+def test_compositor_slots_carry_clip_start_under_the_widget_key() -> None:
+    # compositor.js reads target.clipStart — NiceGUI passes prop keys through
+    # verbatim, so the payload must use that exact camelCase name or the live
+    # preview silently ignores every offset.
+    from frontend.app import compositor_slots
+
+    plan = _plan([_seg(clip='a', offset_frames=int(round(1.5 * DEFAULT_FPS)))])
+    seg = compositor_slots(plan)[0]['segments'][0]
+    assert seg['clipStart'] == 1.5
+
+
+def test_audio_payload_carries_clip_start_under_the_widget_key() -> None:
+    from frontend.app import audio_payload
+
+    plan = _plan([_seg(clip='snd', offset_frames=int(round(2.0 * DEFAULT_FPS)))])
+    plan.tracks[0].kind = 'audio'
+    seg = audio_payload(plan)['segments'][0]
+    assert seg['clipStart'] == 2.0

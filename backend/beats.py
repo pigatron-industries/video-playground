@@ -83,7 +83,11 @@ def _build_audio_bed(items: list[tuple[str, float]], out_path: Path) -> None:
     args += ["-filter_complex", filter_complex, "-map", "[out]",
              "-c:a", "aac", "-b:a", "192k"]
 
-    subprocess.run(args + [str(out_path)], check=True, capture_output=True)
+    # stdin detached: ffmpeg's interactive TTY mode can deadlock an encode
+    # launched from the app's own terminal (see backend.render._detached).
+    subprocess.run(["ffmpeg", "-nostdin", *args[1:], str(out_path)],
+                   check=True, capture_output=True,
+                   stdin=subprocess.DEVNULL)
 
 
 def _extend_beats_to_tail(y: np.ndarray, sr: int, beat_times: list[float],
@@ -478,9 +482,9 @@ def analyze_beats(items: list[tuple[str, float]], base_dir: Path) -> dict | None
         # Decode the bed to a temporary WAV file that librosa/soundfile can read.
         wav_path = base_dir / "renders" / "beats-source.wav"
         subprocess.run(
-            ["ffmpeg", "-y", "-i", str(bed_path), "-acodec", "pcm_s16le",
-             "-ar", "22050", "-ac", "1", str(wav_path)],
-            check=True, capture_output=True)
+            ["ffmpeg", "-nostdin", "-y", "-i", str(bed_path), "-acodec",
+             "pcm_s16le", "-ar", "22050", "-ac", "1", str(wav_path)],
+            check=True, capture_output=True, stdin=subprocess.DEVNULL)
 
         y, sr = sf.read(str(wav_path))
         # soundfile returns (n_samples, n_channels); we asked for mono so squeeze.
@@ -637,6 +641,35 @@ def beat_snapped_duration(beats: list[float], start: float, n_beats: int = 4) ->
     end = min(beats, key=lambda b: abs(b - target_end))
     duration = end - start
     # Degenerate case (start past the last beat): fall back to pure intervals.
+    if duration < 0.1:
+        duration = n_beats * interval
+    return round(duration, 3)
+
+
+def duration_in_beats(beats: list[float], start: float, n_beats: int) -> float | None:
+    """Length of a segment spanning ``n_beats`` beats from ``start``, locked to the
+    detected beat grid.
+
+    The start is mapped to its nearest detected beat and the end to the beat that
+    many intervals later — so the segment covers exactly ``n_beats`` detected
+    intervals even when they're uneven (the same rule :func:`resnap_after_resize`
+    uses to keep spans stable). Past the last detection there's nothing to lock
+    to, so it falls back to the median inter-beat interval. Returns None when
+    there are no usable beats (caller decides how to fall back or error)."""
+    if not beats or n_beats < 1:
+        return None
+    gaps = [b - a for a, b in zip(beats, beats[1:]) if b > a]
+    if not gaps:
+        return None
+    interval = statistics.median(gaps)
+    # Index of the detected beat closest to the start (earliest on a tie).
+    idx = min(range(len(beats)), key=lambda i: abs(beats[i] - start))
+    end_idx = idx + n_beats
+    if end_idx < len(beats):
+        duration = beats[end_idx] - start
+    else:
+        duration = n_beats * interval
+    # Degenerate case (start past the last beat): pure intervals.
     if duration < 0.1:
         duration = n_beats * interval
     return round(duration, 3)

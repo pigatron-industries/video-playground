@@ -96,8 +96,11 @@ re-encodes what actually changed:
 
 1. **Pieces** — each segment is rendered once into a normalized clip cached under
    `renders/tracks/pieces/<content-key>.mp4` (trim → fixed frame rate → cover fit
-   to the track's size, mirror baked in; clip-less segments are black). Untouched
-   segments never re-encode.
+   to its slot's cell size, mirror baked in; clip-less segments are black). Each
+   clip is cropped exactly once. Untouched segments never re-encode. The whole
+   preview pipeline runs at `PREVIEW_SCALE` (half) of the project resolution —
+   encode cost scales with pixel count, so this is ~4x faster and still sharp in
+   the small preview widget; the final export renders at full size.
 2. **Strips** — each track's strip (`renders/tracks/track-<n>.mp4`) is a
    stream-copy concat of its cached pieces: no re-encode, so editing one segment
    costs one small piece render instead of the whole track.
@@ -119,9 +122,9 @@ key for ~1.5s without changing, an ffmpeg job runs in the background (live slots
 keep showing until its mp4 lands). The preview **auto-switches** to the rendered
 composite when one exists and falls back to live slots while it's missing or
 rendering; a small corner badge names the current mode (Live / Rendering… /
-Rendered). Failures back off for 15s so a bad clip can't spin ffmpeg. The final
-export can reuse this same assembly pass with different encoding settings — it
-isn't wired up yet.
+Rendered). Failures back off for 15s so a bad clip can't spin ffmpeg. For the
+final export (`concat_segments`), multi-slot projects render the composite at
+full resolution and remux it into `final.mp4` with the audio bed.
 
 ## Storage
 A project is a folder: `timeline.json` (the plan, with backups before each

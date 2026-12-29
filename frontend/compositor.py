@@ -20,6 +20,10 @@ class Compositor(Element, component='compositor.js'):
         self._props['slots'] = []
         # {segments:[...]} | None — the soundtrack payload (app.audio_payload).
         self._props['audio'] = None
+        # {width, height} | None — the project frame's dimensions; the widget
+        # letterboxes its slot area to this aspect ratio so the live preview
+        # crops exactly like the rendered composite. None fills the panel.
+        self._props['frame'] = None
         # {t, seq}: seq makes every seek push distinct, so re-seeking to a time
         # the widget already sits at still lands (its internal clock may have
         # moved on via playback since).
@@ -42,6 +46,15 @@ class Compositor(Element, component='compositor.js'):
     def set_audio(self, audio) -> None:
         """Push the soundtrack payload (app.audio_payload): None silences it."""
         self._props['audio'] = audio
+        self.update()
+
+    def set_frame(self, width: int | None, height: int | None) -> None:
+        """Push the project frame's dimensions so the preview area keeps its
+        aspect ratio; (None, None) lets it fill the panel instead."""
+        if width and height:
+            self._props['frame'] = {'width': int(width), 'height': int(height)}
+        else:
+            self._props['frame'] = None
         self.update()
 
     def seek(self, t: float) -> None:

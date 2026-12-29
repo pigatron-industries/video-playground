@@ -18,6 +18,7 @@ import pytest
 
 import backend.render as render_mod
 from backend.models import DEFAULT_FPS, RenderPlan, Segment, Track
+from fake_ffmpeg import FakePopen
 from frontend.app import rendered_composite_slots
 
 
@@ -171,15 +172,20 @@ def test_key_tracks_clipless_segments() -> None:
     # The strip key distinguishes them too (the flip/duration rules aside).
     track = Track(segments=[_seg(clip='a'), _seg(status='empty', clip=None)])
     filled_track = Track(segments=[_seg(clip='a'), _seg(clip='b')])
-    assert render_mod._track_strip_key(track) != render_mod._track_strip_key(filled_track)
+    assert (render_mod._track_strip_key(track, 384, 448)
+            != render_mod._track_strip_key(filled_track, 384, 448))
 
 
-def test_strip_key_ignores_resolution_and_mirror() -> None:
-    # Strips normalize to their clips' own size, so project resolution and the
-    # slot-level mirror flag must not invalidate a cached strip.
+def test_strip_key_tracks_cell_size_but_not_slot_mirror() -> None:
+    # Pieces are fitted straight to their slot's cell, so the cell dimensions
+    # are part of the strip key (a resolution or slot-count change re-fits every
+    # piece); the slot-level mirror flag — applied at chunk time — is not.
     track = Track(segments=[_seg(clip='a'), _seg(clip='b')])
     other = Track(segments=[_seg(clip='a'), _seg(clip='b')])
-    assert render_mod._track_strip_key(track) == render_mod._track_strip_key(other)
+    assert (render_mod._track_strip_key(track, 384, 448)
+            == render_mod._track_strip_key(other, 384, 448))
+    assert (render_mod._track_strip_key(track, 384, 448)
+            != render_mod._track_strip_key(track, 256, 448))
 
 
 def test_segment_mirror_changes_both_keys() -> None:
@@ -189,8 +195,8 @@ def test_segment_mirror_changes_both_keys() -> None:
     flipped = _plan([_seg(clip='a', mirror=True), _seg(clip='b')])
 
     assert render_mod.composite_key(flipped) != render_mod.composite_key(base)
-    assert (render_mod._track_strip_key(flipped.tracks[0])
-            != render_mod._track_strip_key(base.tracks[0]))
+    assert (render_mod._track_strip_key(flipped.tracks[0], 384, 448)
+            != render_mod._track_strip_key(base.tracks[0], 384, 448))
 
 
 def test_segment_mirror_does_not_change_key_when_unchanged() -> None:
@@ -253,6 +259,7 @@ def _install_fake_ffmpeg(monkeypatch, calls: list[list[str]]) -> None:
         return SimpleNamespace(returncode=0, stderr='')
 
     monkeypatch.setattr(render_mod.subprocess, 'run', fake_run)
+    monkeypatch.setattr(render_mod.subprocess, 'Popen', FakePopen(calls))
     monkeypatch.setattr(render_mod, 'probe_video_size', lambda p: (768, 448))
     monkeypatch.setattr(render_mod, 'probe_duration', lambda p: None)
 
@@ -282,7 +289,8 @@ def test_render_composite_pieces_strips_chunks_and_splice(tmp_path: Path, monkey
     monkeypatch.setattr(render_mod, 'probe_duration',
                         lambda p: {'track-0.mp4': 5.0, 'track-1.mp4': 2.0}.get(Path(p).name))
 
-    out = render_mod.render_composite(plan, base_dir=tmp_path)
+    progress: list[float] = []
+    out = render_mod.render_composite(plan, base_dir=tmp_path, on_progress=progress.append)
 
     assert out == tmp_path / 'renders' / 'composite.mp4'
     assert out.exists()
@@ -313,11 +321,11 @@ def test_render_composite_pieces_strips_chunks_and_splice(tmp_path: Path, monkey
     chains = _filter_chains(chunk_calls[0][chunk_calls[0].index('-filter_complex') + 1])
     assert 'trim=start=0.000:end=2.000' in chains['0:v']
     assert 'tpad' not in chains['0:v'] and 'tpad' not in chains['1:v']
-    # Full-height cells — halves of the project frame for two tracks. The strips
-    # probe as 768x448, so fitting them to the 384x448 cell scales to full
-    # height (768 wide) and centre-crops the overflow. Every slot but the last
-    # carries a 1px black divider on its right edge.
-    assert 'scale=768:448,crop=384:448' in chains['0:v']
+    # The preview renders at PREVIEW_SCALE (half) of the project resolution: two
+    # tracks → 192x224 cells. The strips probe as 768x448, so fitting them to the
+    # cell scales to full height (384 wide) and centre-crops the overflow. Every
+    # slot but the last carries a 1px black divider on its right edge.
+    assert 'scale=384:224,crop=192:224' in chains['0:v']
     assert 'drawbox=x=iw-1:y=0:w=1:h=ih:color=black:t=fill' in chains['0:v']
     assert 'drawbox' not in chains['1:v']
     assert 'hstack=inputs=2[out]' in chunk_calls[0][chunk_calls[0].index('-filter_complex') + 1]
@@ -336,6 +344,18 @@ def test_render_composite_pieces_strips_chunks_and_splice(tmp_path: Path, monkey
     assert len(chunk_files) == 2
     # The composite sidecar records the whole-plan key (frontend contract).
     assert (tmp_path / 'renders' / 'composite.key').read_text() == render_mod.composite_key(plan)
+
+    # Progress: one unit per segment piece (3) + one per window chunk (2), each
+    # reported as it completes; the final splice/stamp adds a closing 1.0 report.
+    # Each uncached chunk also streams its own encode progress between those
+    # completion ticks (the fake Popen reports half-way through a 2s window, so
+    # +0.5/2.0 of one unit on top of the base fraction).
+    assert progress == [0.2, 0.4, 0.6,          # three pieces complete
+                        0.6 + 0.25 / 5,         # chunk (0,2) streaming halfway
+                        0.8,                    # chunk (0,2) completes
+                        0.8 + (0.5 / 3.0) / 5,  # chunk (2,5) streaming halfway
+                        1.0,                    # chunk (2,5) completes
+                        1.0]                    # splice/stamp closes out
 
 
 def test_render_composite_mirror_flips_left_strip(tmp_path: Path, monkeypatch) -> None:
@@ -393,7 +413,8 @@ def test_clipless_segment_becomes_a_black_piece(tmp_path: Path, monkeypatch) -> 
                  if any('color=c=black' in a for a in _inputs_of(c)))
     inputs = _inputs_of(black)
     assert 'color=c=black' in inputs[0] and 'd=1.500' in inputs[0]
-    assert 's=768x448' in inputs[0] and 'r=24' in inputs[0]
+    # Single track → the cell is the full frame, halved by PREVIEW_SCALE: 384x224.
+    assert 's=384x224' in inputs[0] and 'r=24' in inputs[0]
 
     # The strip splice keeps the timeline's shape: three pieces concatenated.
     strip = next(c for c in calls if '-f' in c and 'concat' in c)
@@ -410,12 +431,14 @@ def test_strip_cover_fits_mixed_aspect_clips(tmp_path: Path, monkeypatch) -> Non
 
     render_mod.render_composite(plan, base_dir=tmp_path)
     piece_calls = [c for c in calls if '-vf' in c]
-    # The track box is the largest clip size seen (1920x1920); both segments
-    # cover it — the wide one keeps its height and loses its sides, the tall one
-    # scales up to the full width and loses its top/bottom. No black padding.
+    # Pieces are fitted straight to their slot's cell — here a single track gets
+    # the full frame, halved by PREVIEW_SCALE (384x224). Each clip is cover-fitted
+    # exactly once: the wide one keeps its height and loses its sides, the tall
+    # one scales up to the full width and loses its top/bottom. No black padding,
+    # no second crop at chunk time (the strip already arrives cell-shaped).
     vfs = [c[c.index('-vf') + 1] for c in piece_calls]
-    assert any('scale=3412:1920,crop=1920:1920' in vf for vf in vfs)
-    assert any('scale=1920:3412,crop=1920:1920' in vf for vf in vfs)
+    assert any('scale=398:224,crop=384:224' in vf for vf in vfs)
+    assert any('scale=384:682,crop=384:224' in vf for vf in vfs)
 
 
 def test_render_composite_mirror_right_keeps_slot_flip(tmp_path: Path, monkeypatch) -> None:
@@ -501,7 +524,9 @@ def test_rerender_overwrites_in_place_without_orphans(tmp_path: Path, monkeypatc
 
     assert out == tmp_path / 'renders' / 'composite.mp4'
     layout = render_mod.composite_layout(plan)
-    chunk_key = render_mod._chunk_key(plan, layout, 0.0, 2.0)
+    # Two tracks → each slot's cell is half the frame (384x448), halved again by
+    # PREVIEW_SCALE: 192x224 pieces, a 384x224 composite frame.
+    chunk_key = render_mod._chunk_key(plan, layout, 0.0, 2.0, width=384, height=224)
     files = sorted(str(p.relative_to(tmp_path / 'renders'))
                    for p in (tmp_path / 'renders').rglob('*') if p.is_file())
     # composite + its key, two strips + their keys, exactly one piece per current
@@ -510,9 +535,9 @@ def test_rerender_overwrites_in_place_without_orphans(tmp_path: Path, monkeypatc
         'composite.key', 'composite.mp4',
         f'composite/{chunk_key}.mp4',
         'tracks/pieces/' + render_mod._segment_piece_key(
-            plan.tracks[0].segments[0], 768, 448) + '.mp4',
+            plan.tracks[0].segments[0], 192, 224) + '.mp4',
         'tracks/pieces/' + render_mod._segment_piece_key(
-            plan.tracks[1].segments[0], 768, 448) + '.mp4',
+            plan.tracks[1].segments[0], 192, 224) + '.mp4',
         'tracks/track-0.key', 'tracks/track-0.mp4',
         'tracks/track-1.key', 'tracks/track-1.mp4'])
 
@@ -573,6 +598,7 @@ def _install_validating_ffmpeg(monkeypatch, calls: list[list[str]],
         return SimpleNamespace(returncode=0, stderr='')
 
     monkeypatch.setattr(render_mod.subprocess, 'run', fake_run)
+    monkeypatch.setattr(render_mod.subprocess, 'Popen', FakePopen(calls))
     monkeypatch.setattr(render_mod, 'probe_video_size', lambda p: (768, 448))
     monkeypatch.setattr(render_mod, 'probe_duration', lambda p: None)
 

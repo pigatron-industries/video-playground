@@ -3,7 +3,8 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from backend.beats import (analyze_beats, audio_items_from_plan,
-                           beat_snapped_duration, load_cached_beats)
+                           beat_snapped_duration, duration_in_beats,
+                           load_cached_beats)
 from backend.models import OpenProjectRequest, RenderPlan, Segment
 from backend.plan_ops import (DEFAULT_DURATION, add_segment, assign_clip,
                               duplicate_segment, fill_track, remove_segment,
@@ -34,6 +35,11 @@ class InsertSegmentRequest(BaseModel):
     duration: float | None = None
     snap_to_beats: bool | None = None
     clip: str | None = None
+    # Length as a whole number of beats instead of seconds — converted with the
+    # project's beat analysis (the segment ends on the detected beat that many
+    # intervals after its start). Wins over ``duration``; needs an analyzed audio
+    # track.
+    duration_beats: int | None = None
 
 
 class FillTrackRequest(BaseModel):
@@ -52,10 +58,18 @@ class SegmentUpdateRequest(BaseModel):
     duration: float | None = None
     prompt: str | None = None
     mirror: bool | None = None
+    # Keep this segment's clip sound out of the final mix (see RenderPlan.
+    # keep_clip_audio for the project-level switch).
+    muted: bool | None = None
     clip: str | None = None
     # Seconds into the clip file where playback starts (clamped so the segment's
     # full length still fits inside the clip).
     clip_offset: float | None = None
+    # New length as a whole number of beats instead of seconds — converted with
+    # the project's beat analysis so the segment ends on the detected beat that
+    # many intervals after its start. Wins over ``duration``; needs an analyzed
+    # audio track.
+    duration_beats: int | None = None
 
 
 def _seg_payload(seg: Segment) -> dict:
@@ -97,6 +111,18 @@ def _snap_duration(plan: RenderPlan, start: float, override: bool | None) -> flo
         return None
     beats = (_cached_beats(plan) or {}).get('beats') or []
     return beat_snapped_duration(beats, start) if beats else None
+
+
+def _beats_duration(plan: RenderPlan, start: float, n_beats: int) -> float:
+    """Length of ``n_beats`` beats from ``start``, locked to the detected grid —
+    a 400 when the project has no fresh beat analysis to convert with."""
+    beats = (_cached_beats(plan) or {}).get('beats') or []
+    duration = duration_in_beats(beats, start, n_beats)
+    if duration is None:
+        raise HTTPException(
+            400, "duration_beats needs a beat analysis — analyze the audio "
+                 "track first (GET /projects/beats?analyze=true)")
+    return duration
 
 
 # ---------------------------------------------------------------------------
@@ -292,11 +318,14 @@ def insert_track_segment(track_idx: int, req: InsertSegmentRequest) -> dict:
         raise HTTPException(404, f"No segment {req.before_id} on track {track_idx}")
 
     duration = req.duration
-    if duration is None:
+    start = (track.span_of(req.before_id)[0] if req.before_id is not None
+             else track.duration)
+    if req.duration_beats is not None:
+        # Explicit beat count wins over both the seconds value and snapping.
+        duration = _beats_duration(plan, start, req.duration_beats)
+    elif duration is None:
         # No explicit length: snap to the beat grid when that's asked for and
         # beats are cached (the Insert button's rule), else the default.
-        start = (track.span_of(req.before_id)[0] if req.before_id is not None
-                 else track.duration)
         duration = _snap_duration(plan, start, req.snap_to_beats)
     seg = add_segment(plan, track_idx, before_id=req.before_id,
                       duration=duration if duration is not None else DEFAULT_DURATION)
@@ -333,20 +362,32 @@ def fill_track_endpoint(track_idx: int, req: FillTrackRequest) -> dict:
 @router.patch("/projects/segments/{segment_id}")
 def update_segment(segment_id: str, req: SegmentUpdateRequest) -> dict:
     """Edit a segment: ``duration`` (seconds — later segments on its track shift
-    automatically), ``prompt``, ``mirror``, ``clip_offset`` (seconds into the clip
-    where playback starts) and/or ``clip``. Only present fields change."""
+    automatically), ``duration_beats`` (a whole number of beats, converted with
+    the project's beat analysis; wins over ``duration``), ``prompt``, ``mirror``,
+    ``muted``, ``clip_offset`` (seconds into the clip where playback starts)
+    and/or ``clip``. Only present fields change."""
     plan = _require_project()
     seg = plan.find(segment_id)
     if seg is None:
         raise HTTPException(404, f"No segment {segment_id} in the open project")
     changed = False
-    if req.duration is not None:
-        changed = resize_segment(plan, segment_id, req.duration) or changed
+    new_duration = req.duration
+    if req.duration_beats is not None:
+        # Explicit beat count wins over the seconds value; the segment's start
+        # on its track anchors where the beat span begins.
+        t_idx = plan.track_index_of(segment_id)
+        start = plan.tracks[t_idx].span_of(segment_id)[0] if t_idx is not None else 0.0
+        new_duration = _beats_duration(plan, start, req.duration_beats)
+    if new_duration is not None:
+        changed = resize_segment(plan, segment_id, new_duration) or changed
     if req.prompt is not None and req.prompt != seg.prompt:
         seg.prompt = req.prompt
         changed = True
     if req.mirror is not None and req.mirror != seg.mirror:
         seg.mirror = req.mirror
+        changed = True
+    if req.muted is not None and req.muted != seg.muted:
+        seg.muted = req.muted
         changed = True
     if req.clip is not None:
         try:

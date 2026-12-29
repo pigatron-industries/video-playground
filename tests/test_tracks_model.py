@@ -143,7 +143,7 @@ def test_tracks_round_trip_through_json() -> None:
     data = json.loads(raw)
     # The saved shape is project settings + tracks; the legacy flat list is gone.
     assert set(data) == {'width', 'height', 'tracks', 'snap_to_beats', 'beat_onset',
-                         'section_boundaries'}
+                         'section_boundaries', 'keep_clip_audio'}
 
     reloaded = RenderPlan.model_validate_json(raw)
     assert len(reloaded.tracks) == 2

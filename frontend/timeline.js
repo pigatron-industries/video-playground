@@ -5,9 +5,11 @@
 // end to end from t=0
 // *within that row*; hidden rows (e.g. the right track while mirroring) stay in
 // the array so event track indices keep pointing at the right plan track.
-// segmentStatus / segmentPrompts / segmentThumbs are flat maps keyed by segment
-// id (ids are unique project-wide); segmentThumbs maps an id to a clip URL whose
-// first frame is drawn as a small chip on the left of the block. beats carries
+// segmentStatus / segmentPrompts / segmentThumbs / segmentAudio are flat maps keyed by
+// segment id (ids are unique project-wide); segmentThumbs maps an id to a clip URL whose
+// first frame is drawn as a small chip on the left of the block; segmentAudio maps an id
+// to {audio, muted} for clips that carry sound — a speaker icon at the block's right edge
+// (struck through while muted). beats carries
 // {bpm, beats:[t,...], onset?} for the ruler's beat ticks — ``onset`` is the
 // index of the beat that starts bar 1 (the downbeat estimate counts every 4th
 // beat from it; Cmd/Option-click a tick to set it, see 'beatonset' below); energy carries
@@ -103,6 +105,7 @@ export default {
     segmentStatus:  { type: Object, default: () => ({}) }, // segment id -> status
     segmentPrompts: { type: Object, default: () => ({}) }, // segment id -> has prompt
     segmentThumbs:  { type: Object, default: () => ({}) }, // segment id -> clip URL (thumbnail)
+    segmentAudio:   { type: Object, default: () => ({}) }, // segment id -> {audio, muted} — speaker icon at the block's right edge
     beats:          { type: Object, default: null },       // {bpm, beats:[t,...]} | null
     energy:         { type: Object, default: null },       // {sections:[{start,end,level}]} | null
     structure:      { type: Object, default: null },       // {boundaries:[t,...]} | null
@@ -208,6 +211,8 @@ export default {
     segmentPrompts: { handler() { this.invalidate(); }, deep: true },
     // New clip URLs start loading off-screen; finished frames repaint the blocks.
     segmentThumbs:  { handler() { this.syncThumbs(); this.invalidate(); }, deep: true, immediate: true },
+    // Speaker-icon state (clip has sound / is muted) — a plain repaint suffices.
+    segmentAudio:   { handler() { this.invalidate(); }, deep: true },
     // New beats may carry a manually chosen onset index — adopt it (default 0)
     // so the downbeat ticks re-phase from there. immediate: on page refresh
     // Python pushes the cached beats while the page is still being built, so
@@ -823,11 +828,19 @@ export default {
         ctx.strokeStyle = isSelected ? '#e6e6ea' : colors.stroke;
         ctx.stroke();
 
-        // Labels center in the space left of the thumbnail chip; a block too
-        // narrow for a readable label beside it shows just the chip.
+        // Speaker icon at the block's right edge: this segment's clip carries
+        // sound (struck through in red while muted — its sound stays out of the
+        // final mix). Narrow blocks skip it rather than crowd the label.
+        const audioInfo = this.segmentAudio && this.segmentAudio[s.id];
+        const showSpeaker = !!audioInfo && w >= 30;
+
+        // Labels center in the space left of the thumbnail chip (and right of the
+        // speaker icon); a block too narrow for a readable label beside it shows
+        // just the chip.
         const labelLeft = chip ? chip.x + chip.w : x1;
-        if (w >= 36 && x1 + w - labelLeft >= 30) {
-          const cx = (labelLeft + x1 + w) / 2;
+        const labelRight = x1 + w - (showSpeaker ? 16 : 0);
+        if (w >= 36 && labelRight - labelLeft >= 30) {
+          const cx = (labelLeft + labelRight) / 2;
           const cy = top + SEG_H / 2;
           const dur = (s.end - s.start).toFixed(1) + 's';
           ctx.textAlign = 'center';
@@ -848,6 +861,12 @@ export default {
           ctx.beginPath();
           ctx.arc(x1 + w - 8, top + 8, 3, 0, Math.PI * 2);
           ctx.fill();
+        }
+
+        // Speaker glyph at the right edge, vertically centered (the prompt dot
+        // sits in the corner, so the two never collide).
+        if (showSpeaker) {
+          this.drawSpeaker(ctx, x1 + w - 10, top + SEG_H / 2, !!audioInfo.muted);
         }
 
         // Dashed cyan outline while a Media-tab clip or OS file drag hovers this
@@ -909,6 +928,40 @@ export default {
       }
 
       this.drawReorderIndicator(ctx, tIdx, top);
+    },
+
+    // Small speaker glyph centered at (cx, cy): cone + sound waves, or a red
+    // strike-through when the segment's clip sound is muted.
+    drawSpeaker(ctx, cx, cy, muted) {
+      ctx.save();
+      const body = muted ? '#8b8b95' : '#d5d5de';
+      ctx.fillStyle = body;
+      ctx.beginPath();
+      ctx.moveTo(cx - 6, cy - 2.5);
+      ctx.lineTo(cx - 3, cy - 2.5);
+      ctx.lineTo(cx + 0.5, cy - 6);
+      ctx.lineTo(cx + 0.5, cy + 6);
+      ctx.lineTo(cx - 3, cy + 2.5);
+      ctx.lineTo(cx - 6, cy + 2.5);
+      ctx.closePath();
+      ctx.fill();
+      if (muted) {
+        ctx.strokeStyle = '#ff7a7a';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(cx - 6, cy + 6);
+        ctx.lineTo(cx + 8, cy - 6);
+        ctx.stroke();
+      } else {
+        ctx.strokeStyle = body;
+        ctx.lineWidth = 1.4;
+        for (const r of [3.5, 6]) {
+          ctx.beginPath();
+          ctx.arc(cx + 1.5, cy, r, -0.9, 0.9);
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
     },
 
     // Insertion indicator for the engaged reorder drag — drawn on the target

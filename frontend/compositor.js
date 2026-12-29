@@ -7,7 +7,9 @@
 // carrying its clip URL (null until rendered), render status, per-segment
 // mirror flag and clipStart (seconds into the clip file where playback starts;
 // 0/absent plays from the top); audio is the soundtrack payload ({segments:[...]} | null) for
-// the hidden <audio> element; cursor is an external
+// the hidden <audio> element; frame is the project frame's dimensions
+// ({width, height} | null) — when set, the slot area keeps that aspect ratio so
+// the live preview crops exactly like the rendered composite; cursor is an external
 // seek target {t, seq} — seq makes every push distinct so re-seeking to the
 // same time still lands. Events out: 'tick' ({t}) while playing, so app.py can
 // drive the timeline playhead. The widget also broadcasts its clock locally on
@@ -74,25 +76,32 @@ export default {
                   color:#55555e;font-size:13px">
         Open a project to preview it here.
       </div>
-      <div v-else style="flex:1;display:flex;min-height:0;gap:1px;padding:6px;
-                         background:#000">
-        <div v-for="(slot, i) in slotList" :key="i"
-             style="position:relative;flex:1 1 0;min-width:0;display:flex;
-                    background:#000;border-radius:4px;overflow:hidden">
-          <video ref="videos" muted playsinline preload="auto"
-                 @loadedmetadata="onMeta"
-                 :style="{width:'100%',height:'100%',objectFit:'cover',
-                          transform: flips[i] ? 'scaleX(-1)' : 'none'}"></video>
-          <div v-if="overlays[i]"
-               style="position:absolute;inset:0;display:flex;align-items:center;
-                      justify-content:center;color:#8b8b95;font-size:12px;text-align:center;
-                      padding:8px;background:rgba(17,17,17,0.72)">
-            {{ overlays[i] }}
-          </div>
-          <div style="position:absolute;top:4px;left:6px;color:#c9c9d2;font-size:10px;
-                      background:rgba(0,0,0,0.55);padding:1px 6px;border-radius:8px;
-                      pointer-events:none">
-            {{ slot.label }}
+      <div v-else style="flex:1;display:flex;align-items:center;justify-content:center;
+                          min-height:0;padding:6px;background:#000">
+        <!-- The slot area keeps the project frame's aspect ratio (letterboxed in
+             black when the panel doesn't match), so each slot's cover crop
+             matches what the rendered composite will show. Without a frame it
+             fills the panel as before. -->
+        <div :style="frameStyle"
+             style="display:flex;gap:1px;background:#000">
+          <div v-for="(slot, i) in slotList" :key="i"
+               style="position:relative;flex:1 1 0;min-width:0;display:flex;
+                      background:#000;border-radius:4px;overflow:hidden">
+            <video ref="videos" muted playsinline preload="auto"
+                   @loadedmetadata="onMeta"
+                   :style="{width:'100%',height:'100%',objectFit:'cover',
+                            transform: flips[i] ? 'scaleX(-1)' : 'none'}"></video>
+            <div v-if="overlays[i]"
+                 style="position:absolute;inset:0;display:flex;align-items:center;
+                       justify-content:center;color:#8b8b95;font-size:12px;text-align:center;
+                       padding:8px;background:rgba(17,17,17,0.72)">
+              {{ overlays[i] }}
+            </div>
+            <div style="position:absolute;top:4px;left:6px;color:#c9c9d2;font-size:10px;
+                        background:rgba(0,0,0,0.55);padding:1px 6px;border-radius:8px;
+                        pointer-events:none">
+              {{ slot.label }}
+            </div>
           </div>
         </div>
       </div>
@@ -103,6 +112,7 @@ export default {
     slots:  { type: Array,  default: () => [] },  // [{label, mirror, segments}]
     audio:  { type: Object, default: null },      // {segments:[...]} | null — soundtrack
     cursor: { type: Object, default: null },      // {t, seq} | null — external seek target
+    frame:  { type: Object, default: null },      // {width, height} | null — project frame dims
   },
 
   data() {
@@ -134,6 +144,16 @@ export default {
       const al = this.audioLayout;
       if (al.length) m = Math.max(m, al[al.length - 1].end);
       return m;
+    },
+    // Sizing for the slot area: with a project frame it keeps that aspect ratio
+    // inside the panel — height fills first and width follows the ratio, clamped
+    // by max-width (the browser transfers the clamp back through the ratio), so
+    // the box always fits and stays centered. Without one it fills the panel.
+    frameStyle() {
+      const f = this.frame;
+      if (!f || !f.width || !f.height) return { width: '100%', height: '100%' };
+      return { aspectRatio: `${f.width} / ${f.height}`,
+               height: '100%', maxWidth: '100%' };
     },
   },
 

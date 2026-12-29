@@ -51,6 +51,10 @@ class Segment(BaseModel):
     # the flip into its track strip. A mirror-right slot flips on top of this,
     # so it still shows the mirror image of what the left side displays.
     mirror: bool = False
+    # When True, the segment's clip sound is left out of the final mix (the Edit
+    # tab's Mute switch) — even while the project keeps original clip audio
+    # (RenderPlan.keep_clip_audio). Audio-track segments mute their clip too.
+    muted: bool = False
     status: Literal["empty", "queued", "rendering", "done", "error"] = "empty"
     # This segment's video clip — generated from frames or uploaded directly; a
     # content-addressed path in clips/. Every track's segments carry one.
@@ -147,6 +151,11 @@ class RenderPlan(BaseModel):
     # reopening a project restores the toggle. Older files without this key load
     # with snapping off (the pydantic default).
     snap_to_beats: bool = False
+    # When True, the sound tracks of the video clips themselves ride along in the
+    # final mix (Project tab's "Keep clip sound" switch): every unmuted segment's
+    # clip audio is concatenated into a bed alongside the audio track's and mixed
+    # in. Older files without this key load with it off (the pydantic default).
+    keep_clip_audio: bool = False
     # Index (into the analyzed beat list) of the manually chosen onset beat —
     # bar 1, set by Cmd/Option-clicking a tick on the ruler. Travels with the
     # project file so it survives cache invalidation (the analysis cache in
