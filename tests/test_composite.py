@@ -318,8 +318,11 @@ def test_render_composite_pieces_strips_chunks_and_splice(tmp_path: Path, monkey
                                           str(tracks_dir / 'track-0.mp4')]
 
     # First window (0,2): both strips cover it — no freeze padding needed.
+    # Trim bounds carry full round-trip precision (repr), not fixed decimals:
+    # window edges sit on the frame grid and a rounded bound can fall past the
+    # frame it names, emptying short windows.
     chains = _filter_chains(chunk_calls[0][chunk_calls[0].index('-filter_complex') + 1])
-    assert 'trim=start=0.000:end=2.000' in chains['0:v']
+    assert 'trim=start=0.0:end=2.0' in chains['0:v']
     assert 'tpad' not in chains['0:v'] and 'tpad' not in chains['1:v']
     # The preview renders at PREVIEW_SCALE (half) of the project resolution: two
     # tracks → 192x224 cells. The strips probe as 768x448, so fitting them to the
@@ -333,8 +336,8 @@ def test_render_composite_pieces_strips_chunks_and_splice(tmp_path: Path, monkey
     # Second window (2,5): the left track ended at 2s — frozen onto its last
     # frame across the rest of the window via tpad before trimming.
     chains = _filter_chains(chunk_calls[1][chunk_calls[1].index('-filter_complex') + 1])
-    assert 'tpad=stop_mode=clone:stop_duration=3.000' in chains['0:v']
-    assert 'trim=start=2.000:end=5.000' in chains['0:v']
+    assert 'tpad=stop_mode=clone:stop_duration=3.0' in chains['0:v']
+    assert 'trim=start=2.0:end=5.0' in chains['0:v']
     assert 'tpad' not in chains['1:v']
 
     # The final splice is a stream-copy concat of the cached chunks.
@@ -356,6 +359,82 @@ def test_render_composite_pieces_strips_chunks_and_splice(tmp_path: Path, monkey
                         0.8 + (0.5 / 3.0) / 5,  # chunk (2,5) streaming halfway
                         1.0,                    # chunk (2,5) completes
                         1.0]                    # splice/stamp closes out
+
+
+def test_subframe_window_between_track_boundaries_keeps_its_frame(
+        tmp_path: Path, monkeypatch) -> None:
+    # Two tracks whose segment boundaries land on adjacent frames (511/24 and
+    # 512/24): the window between them is exactly one frame wide. Rounding the
+    # bounds to three decimals used to push both edges off their frames —
+    # [21.292, 21.333) contains no frame timestamp at all — so the chunk encoded
+    # an empty mp4 that failed decode validation and killed the whole composite
+    # render (retried forever, since the plan never changed).
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls)
+    plan = _plan([_seg(seconds=512 / DEFAULT_FPS, clip='m')],
+                 [_seg(seconds=511 / DEFAULT_FPS, clip='l'),
+                  _seg(seconds=1.0, clip='l2')])
+
+    windows = render_mod._composite_windows(plan, render_mod.composite_layout(plan))
+    assert (511 / DEFAULT_FPS, 512 / DEFAULT_FPS) in windows
+
+    render_mod.render_composite(plan, base_dir=tmp_path)
+    # The one-frame window's chunk trims on the exact frame-grid timestamps —
+    # full round-trip precision, so the bounds compare equal to the frames.
+    subframe = [c for c in calls
+                if f'trim=start={511 / DEFAULT_FPS!r}:end={512 / DEFAULT_FPS!r}'
+                in ' '.join(c)]
+    assert len(subframe) == 1
+
+
+def test_silent_encoder_deadlock_is_killed_at_the_deadline(
+        tmp_path: Path, monkeypatch) -> None:
+    # ffmpeg 8.x can intermittently deadlock its filtergraph mid-encode: the
+    # process stays alive but writes nothing more to the progress pipe. The
+    # reader must enforce its deadline anyway — a bare readline() parks here
+    # forever once the encoder goes silent, freezing the render with the badge
+    # stuck at its last fraction (the hang this test reproduces).
+    import subprocess as sp
+    import time
+
+    monkeypatch.setattr(render_mod, '_FFMPEG_TIMEOUT_S', 2.0)
+    procs = []
+
+    class SilentPopen:
+        """A process whose stdout pipe stays open but silent — the deadlock."""
+        def __init__(self, cmd, **kwargs):
+            self.cmd = [str(c) for c in cmd]
+            r, w = os.pipe()
+            self.stdout = os.fdopen(r, 'r')
+            self._w = w
+            self.killed = False
+            procs.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.stdout.close()
+            os.close(self._w)
+            return False
+
+        def kill(self):
+            self.killed = True
+
+        def wait(self, timeout=None):
+            return -9
+
+    monkeypatch.setattr(render_mod.subprocess, 'Popen', SilentPopen)
+
+    t0 = time.monotonic()
+    with pytest.raises(sp.TimeoutExpired):
+        render_mod._run_ffmpeg_to(['ffmpeg', '-y', '-i', 'in.mp4'],
+                                  tmp_path / 'chunk.mp4',
+                                  duration_hint=1.7, on_fraction=lambda f: None)
+    # Killed at the (scaled-down for the test) deadline, not parked forever —
+    # and well inside the half-hour default ceiling a short window gets scaled to.
+    assert procs[0].killed
+    assert time.monotonic() - t0 < 10
 
 
 def test_render_composite_mirror_flips_left_strip(tmp_path: Path, monkeypatch) -> None:

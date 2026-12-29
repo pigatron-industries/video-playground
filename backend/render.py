@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import select
 import subprocess
 import tempfile
 import threading
@@ -575,7 +576,7 @@ FINAL_CRF = "21"
 # the pixel layout changes in a way the segment list doesn't capture (e.g. the
 # switch from letterboxed to full-height fitting), so caches rendered under the
 # old rules invalidate themselves instead of being served stale.
-_FIT_FORMAT = "cover-5"  # v5: preview pipeline renders at PREVIEW_SCALE of the project resolution (pieces/strips/chunks all carry the rendered size in their keys); v4: single cover fit per clip — pieces render at their slot's cell size, so strips arrive cell-shaped and the chunk-stage fit is a no-op (no compounded crops)
+_FIT_FORMAT = "cover-6"  # v6: composite window bounds snap to the strips' frame grid and trim/tpad bounds are formatted at full precision — chunks re-render once so every window trims on exact frame timestamps (v5: preview pipeline renders at PREVIEW_SCALE of the project resolution; v4: single cover fit per clip)
 
 # Process-wide locks keyed by output path. NiceGUI runs one page instance per
 # browser tab, so every open tab schedules its own composite renders — without
@@ -636,17 +637,26 @@ def _run_ffmpeg_to(args: list[str], out_path: Path,
     With ``duration_hint`` (the expected output length in seconds) *and*
     ``on_fraction`` given, ffmpeg runs with its -progress pipe and the callback
     receives this operation's own 0.0–1.0 completion as it encodes — a long
-    render can then report continuously instead of only when it finishes."""
+    render can then report continuously instead of only when it finishes.
+
+    The per-call ceiling scales with ``duration_hint`` when given: a deadlocked
+    encode should be killed and retried quickly (the scheduler backs off and the
+    cached artifacts make the retry cheap), not parked for the full half-hour —
+    a two-second window that hangs costs at most a couple of minutes either way,
+    but a stalled long chunk shouldn't wait thirty before the retry."""
     tmp = out_path.with_name(
         f".{out_path.stem}.{os.getpid()}-{uuid.uuid4().hex[:8]}.part"
         f"{out_path.suffix or '.mp4'}")
+    timeout = _FFMPEG_TIMEOUT_S
+    if duration_hint and duration_hint > 0 and on_fraction is not None:
+        timeout = min(timeout, max(120.0, duration_hint * 30))
     try:
         if on_fraction is None or not duration_hint or duration_hint <= 0:
             _detached([*args, str(tmp)], check=True, capture_output=True,
-                      timeout=_FFMPEG_TIMEOUT_S)
+                      timeout=timeout)
         else:
             import time as _time
-            deadline = _time.monotonic() + _FFMPEG_TIMEOUT_S
+            deadline = _time.monotonic() + timeout
             with subprocess.Popen([*args[:1], "-nostdin", *args[1:],
                                    "-progress", "pipe:1", str(tmp)],
                                   stdin=subprocess.DEVNULL,
@@ -654,18 +664,26 @@ def _run_ffmpeg_to(args: list[str], out_path: Path,
                                   stderr=subprocess.DEVNULL, text=True) as proc:
                 # Read the progress pipe against a deadline: ffmpeg 8.x can
                 # intermittently deadlock its filtergraph on multi-input jobs
-                # (all threads idle, nothing written), and a plain blocking read
-                # would park here forever — the timeout that guards every other
-                # call must guard this one too. stderr goes to devnull: nobody
-                # reads it, and a full pipe buffer would block the encoder.
+                # (all threads idle, nothing written). A bare readline() parks
+                # here forever once the encoder goes silent — past the deadline
+                # this loop exists to enforce — so each read first waits (via
+                # select) for data or EOF within the remaining budget. stderr
+                # goes to devnull: nobody reads it, and a full pipe buffer would
+                # block the encoder.
+                stream = getattr(proc, 'stdout', None)
                 while True:
                     remaining = deadline - _time.monotonic()
                     if remaining <= 0:
                         proc.kill()
                         proc.wait()
-                        raise subprocess.TimeoutExpired([*args, str(tmp)],
-                                                        _FFMPEG_TIMEOUT_S)
-                    line = proc.stdout.readline() if hasattr(proc, 'stdout') else proc.readline()
+                        raise subprocess.TimeoutExpired([*args, str(tmp)], timeout)
+                    if stream is not None and hasattr(stream, 'fileno'):
+                        ready, _, _ = select.select([stream], [], [],
+                                                    min(remaining, 1.0))
+                        if not ready:
+                            continue  # re-check the deadline; keep waiting
+                    line = (stream.readline() if stream is not None
+                            else proc.readline())
                     if not line:  # EOF — ffmpeg exited (or closed the pipe)
                         break
                     frac = _progress_fraction(line.strip(), duration_hint)
@@ -716,6 +734,20 @@ def _output_is_decodable(path: Path) -> bool:
 def _even(n: float) -> int:
     """Round down to an even integer ≥ 2 (yuv420p needs even dimensions)."""
     return max(2, int(n) - int(n) % 2)
+
+
+def _ts(v: float) -> str:
+    """Format a seconds value for ffmpeg filter arguments at full round-trip
+    precision.
+
+    Composite window bounds sit on the strips' frame grid (k/DEFAULT_FPS), and
+    frames are compared against them by timestamp: formatting with fewer digits
+    than the grid needs rounds a bound *off* its frame — 511/24 = 21.291667
+    becomes '21.292' at three decimals, which is past that frame's own
+    timestamp, so a one-frame window trims to nothing and encodes an empty mp4.
+    repr() is the shortest decimal that parses back to the identical double, so
+    grid points compare equal to the frames they name."""
+    return repr(float(v))
 
 
 def _cover_fit(size: tuple[int, int] | None, width: int, height: int) -> str:
@@ -1055,14 +1087,24 @@ def _composite_windows(plan: RenderPlan, layout: list[dict]) -> list[tuple[float
     """The time windows the composite is rendered in: cuts at every segment
     boundary across the visible tracks (plus t=0), so a window's pixels depend
     only on the segments overlapping it. Editing one segment can then re-render
-    just its own window instead of the whole preview."""
+    just its own window instead of the whole preview.
+
+    Boundaries are snapped to the strips' frame grid (pieces resample to
+    DEFAULT_FPS and start at zero, so every strip's frames sit exactly on
+    k/DEFAULT_FPS). Rounding them to plain decimals instead could land a cut
+    *between* two frame timestamps: when two tracks' boundaries fell within one
+    frame of each other, the window between them contained no frame at all, its
+    trim encoded an empty mp4 and failed decode validation — killing the whole
+    composite render (and every retry, since the plan hadn't changed). Snapping
+    also merges boundaries from different tracks that land on the same frame."""
     bounds = {0.0}
     for t_idx in sorted({s["track"] for s in layout}):
         t = 0.0
         for seg in plan.tracks[t_idx].segments:
             t += seg.duration_seconds
-            if t > 1e-6:
-                bounds.add(round(t, 3))
+            grid = round(t * DEFAULT_FPS) / DEFAULT_FPS
+            if grid > 1e-6:
+                bounds.add(grid)
     ordered = sorted(bounds)
     return [(ordered[i], ordered[i + 1]) for i in range(len(ordered) - 1)]
 
@@ -1129,15 +1171,18 @@ def render_composite_chunk(plan: RenderPlan, layout: list[dict],
         # so [a, b) is always fully covered (frozen picture where the track ran out).
         pre = max(0.0, b - dur_i)
         flip = ",hflip" if slot["mirror"] else ""
-        tpad_pre = (f"tpad=stop_mode=clone:stop_duration={pre:.3f},"
+        tpad_pre = (f"tpad=stop_mode=clone:stop_duration={_ts(pre)},"
                     if pre > 1e-6 else "")
         # A 1px black line on the right edge of every slot but the last marks
         # each boundary between adjacent tracks (the mirror-right slot is always
         # last, so its flipped copy needs no divider of its own).
         divider = ("" if i == len(layout) - 1
                    else ",drawbox=x=iw-1:y=0:w=1:h=ih:color=black:t=fill")
+        # Full-precision bounds (_ts): the window edges sit on the strips' frame
+        # grid, and a decimal-rounded bound can fall past the frame it names —
+        # see _ts for why that empties short windows.
         parts.append(
-            f"[{i}:v]{tpad_pre}trim=start={a:.3f}:end={b:.3f},"
+            f"[{i}:v]{tpad_pre}trim=start={_ts(a)}:end={_ts(b)},"
             f"setpts=PTS-STARTPTS,{_cover_fit(sizes[i], cell_w, cell_h)},"
             f"setsar=1{divider}{flip}[s{i}]")
         labels.append(f"[s{i}]")
