@@ -532,10 +532,11 @@ def _mux_audio_bed(video_path: Path, audio_items: list[tuple[str, float, float]]
 #                  frame rate → cover fit to its slot's cell size, mirror baked
 #                  in; clip-less segments render as black). Fitting straight to
 #                  the final cell geometry crops each clip exactly once.
-#   2. strips    — each track's strip is a stream-copy concat of its cached
-#                  pieces (renders/tracks/track-<n>.mp4): no re-encode, so an
-#                  edited segment costs one small piece render, not the whole
-#                  track.
+#   2. strips    — each track's strip is one continuous encode of its cached
+#                  pieces (renders/tracks/track-<n>.mp4; see _filter_concat for
+#                  why not a stream-copy remux): an edited segment still costs
+#                  only one small piece render plus the strip pass, not whole
+#                  new clips.
 #   3. chunks    — the composite timeline is cut into windows at every segment
 #                  boundary across the visible tracks; each window [a,b) is
 #                  rendered once (strips trimmed to the window, cover-fitted into
@@ -576,7 +577,7 @@ FINAL_CRF = "21"
 # the pixel layout changes in a way the segment list doesn't capture (e.g. the
 # switch from letterboxed to full-height fitting), so caches rendered under the
 # old rules invalidate themselves instead of being served stale.
-_FIT_FORMAT = "cover-6"  # v6: composite window bounds snap to the strips' frame grid and trim/tpad bounds are formatted at full precision — chunks re-render once so every window trims on exact frame timestamps (v5: preview pipeline renders at PREVIEW_SCALE of the project resolution; v4: single cover fit per clip)
+_FIT_FORMAT = "cover-7"  # v7: pieces freeze-pad short source clips to their nominal duration and strips splice as one continuous encode (no per-piece IDRs reconfiguring the decoder mid-trim) — everything rebuilds once so strips sit exactly on the plan's timeline (v6: window bounds snap to the frame grid, trim bounds at full precision; v5: PREVIEW_SCALE pipeline; v4: single cover fit per clip)
 
 # Process-wide locks keyed by output path. NiceGUI runs one page instance per
 # browser tab, so every open tab schedules its own composite renders — without
@@ -998,8 +999,18 @@ def render_segment_piece(seg: Segment, width: int, height: int, out_path: Path) 
         # timeline. Trimming after ``fps`` lands on exact CFR boundaries instead.
         # The clip offset rides along as the trim's start point.
         span = f"start={off:.3f}:end={off + dur:.3f}" if off > 1e-6 else f"duration={dur}"
+        # A clip shorter than its segment (the user dragged a beat boundary past
+        # the clip's end) used to render as a short piece: the strip then came up
+        # that much under the plan's timeline, and every later segment on the
+        # track played early against the audio bed — the drift grew toward the
+        # end of the file, and because each track ran out at its own boundary the
+        # centre and side cells desynced from each other too. tpad clones the
+        # clip's last frame across the missing span *before* the trim, so the
+        # piece always covers its full nominal duration (a freeze-frame tail);
+        # clips long enough for the segment are untouched by it.
         args += ["-i", str(seg.output_path),
                  "-vf", (f"fps={DEFAULT_FPS:g},"
+                         f"tpad=stop_mode=clone:stop_duration={_ts(dur)},"
                          f"trim={span},setpts=PTS-STARTPTS,"
                           f"{_cover_fit(size, width, height)},"
                          f"setsar=1{flip},format=yuv420p")]
@@ -1045,6 +1056,31 @@ def _copy_concat(sources: list[Path], out_path: Path,
         tmp.unlink(missing_ok=True)  # a no-op once the rename succeeded
 
 
+def _filter_concat(sources: list[Path], out_path: Path) -> None:
+    """Splice ``sources`` end to end into one continuous encode.
+
+    Unlike :func:`_copy_concat` this re-encodes, and that is the point for track
+    strips: a stream-copy concat leaves every piece's own IDR in place, so the
+    decoder meets a fresh sequence header at each piece boundary. ffmpeg reacts
+    to those by reconfiguring the decode→filter chain mid-stream, which re-latches
+    ``setpts=PTS-STARTPTS`` — a trimmed window spanning a boundary then saw its
+    timestamps restart from zero (a sawtooth), and hstack/trim dropped every frame
+    between the two runs (a 43-frame window came out as 34). One continuous encode
+    has a single SPS/PPS and an even keyframe interval, so windows trim cleanly no
+    matter how many piece boundaries they span."""
+    args = ["ffmpeg", "-y"]
+    for p in sources:
+        args += ["-i", str(p)]
+    inputs = "".join(f"[{i}:v]" for i in range(len(sources)))
+    args += ["-filter_complex",
+             f"{inputs}concat=n={len(sources)}:v=1:a=0[cv]", "-map", "[cv]",
+             "-c:v", "libx264", "-crf", STRIP_CRF, "-preset", PRESET,
+             # Keyframe about every second, like the chunks: keeps the strip
+             # seekable for window trims that start mid-GOP.
+             "-g", f"{DEFAULT_FPS:g}", "-movflags", "+faststart", "-an"]
+    _run_ffmpeg_to(args, out_path)
+
+
 def render_track_strip(track: Track, width: int, height: int, out_path: Path,
                        on_piece: Callable[[], None] | None = None) -> Path:
     """Assemble one track's concat strip from its cached per-segment pieces.
@@ -1054,11 +1090,12 @@ def render_track_strip(track: Track, width: int, height: int, out_path: Path,
     slot's cell size ``width``×``height``, mirror baked in; clip-less segments
     render as black. Fitting pieces straight to their final cell geometry means
     each clip is cropped exactly once (no compounded crops from a second fit at
-    chunk time), and the strip itself — a stream-copy concat of those pieces —
-    arrives with the cell's aspect ratio, so an edit re-encodes only the segments
-    that changed instead of the whole track. ``on_piece``, if given, is called
-    after each segment's piece is accounted for (rendered or already cached) —
-    the progress hook :func:`render_composite` uses to report completion."""
+    chunk time), and the strip itself — one continuous encode of those pieces
+    (:func:`_filter_concat`) — arrives with the cell's aspect ratio, so an edit
+    re-encodes only the segments that changed instead of the whole track.
+    ``on_piece``, if given, is called after each segment's piece is accounted for
+    (rendered or already cached) — the progress hook :func:`render_composite`
+    uses to report completion."""
     pieces_dir = out_path.parent / "pieces"  # renders/tracks/pieces/
     pieces_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1074,7 +1111,7 @@ def render_track_strip(track: Track, width: int, height: int, out_path: Path,
         if on_piece is not None:
             on_piece()
 
-    _copy_concat(piece_paths, out_path)
+    _filter_concat(piece_paths, out_path)
     if not _output_is_decodable(out_path):
         # Drop it rather than cache a corrupt strip: the assembly pass would
         # otherwise bake its garbage into every composite built from this track.
@@ -1219,8 +1256,8 @@ def render_composite(plan: RenderPlan, base_dir: Path | None = None,
     ``on_progress``, if given, is called with a 0.0–1.0 completion fraction as
     work finishes: one unit per segment piece (rendered or already cached) plus
     one per composite window chunk — the two stages that dominate render time.
-    The stream-copy strip splices and final splice are too cheap to track, so
-    progress jumps slightly at those boundaries; it always ends at 1.0.
+    The strip splices and final splice aren't tracked, so progress jumps slightly
+    at those boundaries; it always ends at 1.0.
 
     Incremental pipeline (see the section header): per-segment pieces cached by
     content key → per-track strips spliced from those pieces with stream copy →
@@ -1264,8 +1301,8 @@ def render_composite(plan: RenderPlan, base_dir: Path | None = None,
         # Stage 1 — strips for the distinct source tracks (a mirror slot reuses
         # the left track's strip; it gets flipped during chunk rendering instead).
         # Each is a fixed-name file whose sidecar records its content key; under
-        # the hood it's just a stream-copy splice of the segments' cached pieces,
-        # so only edited segments re-encode. Pieces are fitted straight to their
+        # the hood it's one continuous encode of the segments' cached pieces (see
+        # _filter_concat), so only edited segments re-encode. Pieces are fitted straight to their
         # slot's cell size — every layout slot shares one cell geometry — so each
         # clip is cover-fitted exactly once and the strips arrive cell-shaped.
         # The whole pipeline runs at ``scale`` of the project resolution (the
@@ -1277,7 +1314,7 @@ def render_composite(plan: RenderPlan, base_dir: Path | None = None,
 
         # Progress accounting: one unit per segment piece (across the distinct
         # source tracks — a mirror slot reuses its track's strip) plus one per
-        # composite window. The stream-copy splices are too cheap to count.
+        # composite window. The strip and final splices aren't counted.
         windows = _composite_windows(plan, layout)
         total_units = sum(len(plan.tracks[s["track"]].segments)
                           for s in {slot["track"]: slot for slot in layout}.values())

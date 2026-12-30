@@ -306,10 +306,17 @@ def test_render_composite_pieces_strips_chunks_and_splice(tmp_path: Path, monkey
     pieces = sorted(p.name for p in (tracks_dir / 'pieces').glob('*.mp4'))
     assert len(pieces) == 3
 
-    # The strip splices are stream-copy concats of the track's pieces.
-    strip_calls = [c for c in calls if '-f' in c and 'concat' in c and 'track-' in str(c)]
+    # The strips are one continuous encode of the track's pieces (a filter concat,
+    # not a stream-copy remux — see _filter_concat): every piece is an input and
+    # the graph joins them with concat=n=<piece count>. A stream-copy splice would
+    # leave each piece's IDR in place; the decoder reconfigures on those mid-trim
+    # and windows spanning a boundary lose their frames.
+    strip_calls = [c for c in calls if '-filter_complex' in c
+                   and 'concat=n=' in c[c.index('-filter_complex') + 1]]
     assert len(strip_calls) == 2
-    assert all('-c' in c and 'copy' in c for c in strip_calls)
+    assert all('libx264' in c for c in strip_calls)
+    # Each strip's inputs are that track's cached pieces.
+    assert all(any('pieces' in a for a in c) for c in strip_calls)
 
     # Window chunks: inputs are the strips in screen order (Left first, then Main).
     chunk_calls = calls[-3:-1]
@@ -359,6 +366,33 @@ def test_render_composite_pieces_strips_chunks_and_splice(tmp_path: Path, monkey
                         0.8 + (0.5 / 3.0) / 5,  # chunk (2,5) streaming halfway
                         1.0,                    # chunk (2,5) completes
                         1.0]                    # splice/stamp closes out
+
+
+def test_short_clip_piece_freeze_pads_to_the_nominal_duration(
+        tmp_path: Path, monkeypatch) -> None:
+    # A clip shorter than its segment (a beat boundary dragged past the clip's
+    # end) used to render as a short piece: the strip then came up under the
+    # plan's timeline by exactly the missing span, and every later segment on
+    # the track played early against the audio bed — the drift grew toward the
+    # end of the file, and since each track ran out at its own boundary the
+    # centre and side cells desynced from each other too. The piece now
+    # freeze-pads the missing span (tpad clone) before trimming, so it always
+    # covers its full nominal duration.
+    calls: list[list[str]] = []
+    _install_fake_ffmpeg(monkeypatch, calls)
+    clip = tmp_path / 'clip.mp4'
+    clip.write_bytes(b'fake')
+    seg = Segment(duration_frames=86, output_path=str(clip))  # 3.583s nominal
+
+    render_mod.render_segment_piece(seg, 128, 224, tmp_path / 'piece.mp4')
+
+    vf = calls[0][calls[0].index('-vf') + 1]
+    dur = round(86 / DEFAULT_FPS, 3)
+    # The pad covers the whole nominal span and rides between the fps resample
+    # and the trim — clips long enough for the segment are untouched by it.
+    assert f'tpad=stop_mode=clone:stop_duration={dur!r}' in vf
+    assert vf.index('tpad') < vf.index('trim=')
+    assert f'trim=duration={dur:.3f}' in vf
 
 
 def test_subframe_window_between_track_boundaries_keeps_its_frame(
